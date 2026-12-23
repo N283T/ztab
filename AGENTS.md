@@ -2,48 +2,60 @@
 
 ## Project Overview
 
-`ztab` is a standalone multi-model tabular ML & foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`), with **zero Python, PyTorch, LightGBM, or Xcode CLI runtime dependencies**, implementing:
+`ztab` is a standalone multi-model tabular ML & foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`), with **zero Python, PyTorch, LightGBM, XGBoost, or Xcode CLI runtime dependencies**:
 
-- **LightGBM (`--model lgbm`)**: Pure-Zig histogram leaf-wise GBDT trainer (L2 regression, binary logloss, multiclass softmax, optimal NaN missing-value routing, histogram subtraction, L1/L2 regularization) + multi-threaded inference + bidirectional official LightGBM `.txt` model compatibility.
-- **TabICL v2 (`--model tabicl`)**: Full 3-stage `ColEmbedding` (ISAB + QASSMax) + `RowInteraction` (RoPE) + 12-block `ICLearning` (QASSMax) for both classification (up to 10 classes) and 999-quantile regression.
-- **TabPFN v3.5 (`--model tabpfn`)**: Single-file unified `.safetensors` engine (835 MB, zero conversion) with Fourier+ECDF cell embedding, 3-block ISAB `FeatureDistributionEmbedder`, 3-block RoPE `ColumnAggregator` (8 CLS tokens), 24-block MQA `ICLTransformer` (`D=1024`), and unified `MultiTaskHeads` (160-class `ManyClassDecoder` + 5000-bucket bar-distribution regression head).
-- **TabPFN v2.6 (`--model tabpfn-v2.6`)**: Compact 24-block 2D post-RMSNorm `PerFeatureTransformer` (`emsize=192, nhead=3`, 64 thinking rows, MQA test attention, pre-generated column embeddings) for classification and regression.
+- **Classic ML (pure Zig)**:
+  - `lgbm` — Histogram leaf-wise GBDT trainer, multi-threaded inference, bidirectional official LightGBM `.txt` compatibility.
+  - `xgb` — Depth-wise histogram GBDT trainer (L1/L2/gamma, `default_left` NaN routing) + bidirectional official XGBoost 3.x JSON compatibility.
+  - `catboost` — Symmetric oblivious decision trees (branchless bitmask inference) + CatBoost-style JSON import/export.
+  - `rf`, `et` — Random Forest & ExtraTrees (Gini/MSE, NaN routing, ExtraTrees OOB bootstrap p-value check).
+  - `ridge`, `logreg` — Exact `f64` Cholesky Ridge & Nesterov accelerated L2 binary/multiclass softmax.
+  - `mlp` — Trainable Tabular ResNet-MLP (missingness indicators, LayerNorm, SiLU, analytical backprop, AdamW + cosine LR).
+- **Tabular Foundation Models & Prior (Metal + CPU, FP32/BF16/Q8)**:
+  - `tabicl` / `nanotabicl` — TabICL v2 & NanoTabICLv2 (+ pure-Zig SCM causal-graph synthetic prior generator `--gen-prior`).
+  - `tabpfn` — Unified TabPFN v3.5 (835 MB direct `.safetensors`, 160-class + 5000-bucket regression).
+  - `tabpfn-v2.6` — Compact TabPFN v2.6 (2D post-RMSNorm `PerFeatureTransformer` + 64 thinking rows).
+  - `kumo-small` / `kumo-large` — NVIDIA Kumo-Tabular (`CellEmbedding`, interleaved Col/Row, `LogScale`/`GatedLogScale`, GQA `kv_heads_q=2` on `large`).
+  - `causilo` — Nums AI Causilo 1.5 (1.0 GB direct `.safetensors`, ECDF + Fourier, SwiGLU, unit-RMS Q/K, `BoundedQASSMax`, final RowLayer broadcast-before-gather).
 
 ## Build & Verification Commands
 
 ```bash
-# Build ReleaseFast binary
 zig build -Doptimize=ReleaseFast
-
-# Run unit tests (Metal runtime, safetensors, GEMM F32/BF16/Q8, LayerNorm, RMSNorm, RoPE, SDPA, CSV, LightGBM)
 zig build test --summary all
-
-# Format check
 zig fmt --check build.zig build.zig.zon src/*.zig
+zig build -Dtarget=x86_64-linux-gnu   # verify cross-compile (then rebuild native ReleaseFast!)
 
-# Verify numerical parity vs official Python LightGBM / PyTorch TabICL v2 / TabPFN v3.5 / TabPFN v2.6
-python3 scripts/verify_lgbm_tabicl_oracle.py
-python3 scripts/verify_tabpfn_oracle.py
-python3 scripts/verify_tabpfn_v26_oracle.py
-python3 scripts/benchmark_tabular.py
+# Oracles (via uv)
+DYLD_LIBRARY_PATH="$(uv run --with torch python3 -c "import pathlib, torch; print(pathlib.Path(torch.__file__).parent / 'lib')")" \
+  uv run --with torch --with lightgbm --with tabicl --with safetensors --with numpy --with scikit-learn python3 scripts/verify_lgbm_tabicl_oracle.py
+uv run --with xgboost --with numpy python3 scripts/verify_xgboost_oracle.py
+uv run --with torch --with safetensors --with numpy python3 scripts/verify_nanotabicl_oracle.py
+uv run --with torch --with safetensors --with numpy --with scikit-learn --with scipy --with pydantic --with pydantic-settings --with einops --with packaging python3 scripts/verify_tabpfn_oracle.py
+uv run --with torch --with safetensors --with numpy --with scikit-learn --with scipy --with pydantic --with pydantic-settings --with einops --with packaging python3 scripts/verify_tabpfn_v26_oracle.py
+uv run --with torch --with safetensors --with numpy --with scipy --with pandas --with pyarrow --with huggingface_hub python3 scripts/verify_kumo_oracle.py
+uv run --with torch --with safetensors --with numpy --with scikit-learn --with pandas --with psutil python3 scripts/verify_causilo_oracle.py
 ```
 
 ## Module Map
 
 - `src/metal.zig` — Self-contained Apple Metal runtime via `dlopen` + `objc_msgSend` (MSL 3.1, `fastMathEnabled = false`) + 64-byte aligned CPU fallback.
-- `src/shaders/ops.metal` — Metal compute kernels: `gemm_f32_nt`, `gemm_bf16_nt`, fused Group-32 INT8 `gemm_q8_nt`, `layer_norm`, `rms_norm`, `gelu_inplace`, `silu_inplace`, `relu_inplace`, `add_scaled`, `rope_1d`, `qassmax_apply`, batched MHA/GQA `sdpa_batched`, `transpose_rce`, `slice_kv_heads`.
-- `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|bf16|q8`), persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, and Metal-vs-CPU parity tests.
+- `src/shaders/ops.metal` — Metal kernels: `gemm_f32_nt`, `gemm_bf16_nt`, `gemm_q8_nt`, `layer_norm`, `rms_norm` (optional `clamp_eps`), `gelu_inplace`, `silu_inplace`, `relu_inplace`, `add_scaled`, `swiglu_mul`, `rope_1d`, `qassmax_apply` (modes 0/1/2), `sdpa_batched`, `sdpa_flash_d64`, `transpose_rce`, `slice_kv_heads`.
+- `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|bf16|q8`), persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, Metal-vs-CPU parity unit tests.
 - `src/safetensors.zig` — Zero-copy `mmap` `.safetensors` loader (single & sharded) with `__metadata__` JSON support.
-- `src/csv.zig` — Pure-Zig CSV/TSV parser with NaN handling and categorical column/label encoding.
-- `src/lgbm.zig` — Pure-Zig histogram leaf-wise GBDT trainer, multi-threaded inference, and bidirectional official LightGBM `.txt` parser/writer.
-- `src/tabicl.zig` — TabICL v2 Classifier & Regressor (`ColEmbedding` + `RowInteraction` + `ICLearning`).
-- `src/tabpfn.zig` — Unified TabPFN v3.5 Classifier & Regressor (direct `.safetensors` loading).
-- `src/tabpfn_v26.zig` — TabPFN v2.6 Classifier & Regressor (2D `PerFeatureTransformer` + 64 thinking rows).
-- `src/main.zig` — Unified CLI supporting CSV training/inference, feature-permutation ensembling (`--ensemble K`), BF16/Q8 quantization, and raw-tensor oracle mode.
+- `src/csv.zig` — Pure-Zig CSV/TSV parser with NaN handling and canonical categorical/label encoding.
+- `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig` — Pure-Zig classic ML suite.
+- `src/prior.zig` — Pure-Zig NanoTabICL SCM synthetic tabular dataset generator.
+- `src/tabicl.zig` — TabICL v2 & NanoTabICLv2 Classifier & Regressor.
+- `src/tabpfn.zig`, `src/tabpfn_v26.zig` — TabPFN v3.5 & v2.6.
+- `src/kumo.zig` — NVIDIA Kumo-Tabular (`small` & `large`, Clf & Reg).
+- `src/causilo.zig` — Nums AI Causilo 1.5 (Clf & Reg).
+- `src/root.zig`, `src/main.zig` — Library root & unified CLI.
 
 ## Rules & Conventions
 
 - **Zero external Zig dependencies** (`build.zig.zon` has no third-party deps).
-- **Never commit model weights** (`.ckpt`, `.safetensors`). Weights live under `~/.cache/ztab/`.
-- **Correctness first**: Any kernel or architecture change must pass `zig build test` and preserve `< 1e-4` FP32 `rel_L2` parity vs official PyTorch / LightGBM oracles.
+- **Never commit model weights** (`.ckpt`, `.safetensors`, `.pt`) or `__pycache__/`. Weights live under `~/.cache/ztab/`.
+- **Metal memory safety**: Always call `try eng.sync(diag)` inside a lexical block before `defer buf.deinit()` frees Metal scratch buffers (`commandBufferWithUnretainedReferences`).
+- **Correctness first**: Any kernel or architecture change must pass `zig build test` and preserve `< 1e-4` FP32 `rel_L2` parity vs official PyTorch / LightGBM / XGBoost oracles.
 - Use Conventional Commits in English.

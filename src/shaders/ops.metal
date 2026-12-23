@@ -287,7 +287,7 @@ struct NormParams {
     uint rows;
     uint dim;
     float eps;
-    uint flags; // bit 0: has_weight, bit 1: has_bias
+    uint flags; // bit 0: has_weight, bit 1: has_bias (layer_norm) / clamp_eps (rms_norm)
 };
 
 kernel void layer_norm(
@@ -356,7 +356,9 @@ kernel void rms_norm(
     threadgroup float scratch[4];
     if (lane == 0) scratch[sg] = vsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = rsqrt((scratch[0] + scratch[1] + scratch[2] + scratch[3]) / float(p.dim) + p.eps);
+    const float mean_sq = (scratch[0] + scratch[1] + scratch[2] + scratch[3]) / float(p.dim);
+    const bool clamp_eps = (p.flags & 2u) != 0u;
+    float inv_rms = rsqrt(clamp_eps ? max(mean_sq, p.eps) : (mean_sq + p.eps));
 
     const bool has_w = (p.flags & 1u) != 0u;
     for (uint c = tid; c < p.dim; c += 128) {
@@ -424,6 +426,18 @@ kernel void add_scaled(
     Y[i] += p.alpha * X[i];
 }
 
+kernel void swiglu_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *val [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant ElemParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= p.n) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + exp(-g))) * val[i];
+}
+
 // ============================================================================
 // 4. Rotary Positional Embeddings (RoPE) on layout [B, L, H, D]
 // ============================================================================
@@ -474,7 +488,7 @@ struct QassmaxParams {
     uint BL;
     uint H;
     uint D;
-    uint has_qmod; // 0 = base_scale only, 1 = base_scale * (1 + tanh(q_mod))
+    uint has_qmod; // 0 = base_scale only, 1 = base_scale * (1 + tanh(q_mod)), 2 = bounded_multiplier(q_mod, 2.0)
 };
 
 kernel void qassmax_apply(
@@ -488,8 +502,12 @@ kernel void qassmax_apply(
     if (i >= total) return;
     const uint hd = i % (p.H * p.D);
     float s = base_scale[hd];
-    if (p.has_qmod != 0u) {
+    if (p.has_qmod == 1u) {
         s *= (1.0f + tanh(q_mod[i]));
+    } else if (p.has_qmod == 2u) {
+        constexpr float LN2 = 0.6931471805599453f;
+        constexpr float INV_LN2 = 1.4426950408889634f;
+        s *= exp(LN2 * tanh(q_mod[i] * INV_LN2));
     }
     Q[i] *= s;
 }
@@ -620,4 +638,192 @@ kernel void slice_kv_heads(
     const uint col = i % p.out_width;
     const uint row = i / p.out_width;
     dst[i] = src[(ulong)row * p.in_stride + col];
+}
+
+// ============================================================================
+// 8. FlashAttention-2 Tiled simdgroup_float8x8 SDPA for D=64
+//    Grid: (ceil(Lq / 32), Hq, B), Threadgroup: 128 threads (4 simdgroups)
+//    Requires D == 64, Lq >= 32, k_end >= 64.
+// ============================================================================
+
+kernel void sdpa_flash_d64(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint D = 64;
+    constexpr uint LD_KV = 68;
+
+    const uint q0 = tg.x * BM;
+    const uint hq = tg.y;
+    const uint b = tg.z;
+    if (q0 >= p.Lq || hq >= p.Hq || b >= p.B) return;
+
+    const uint gqa_ratio = p.Hq / p.Hkv;
+    const uint hkv = hq / gqa_ratio;
+    const uint k_end = (p.k_limit > 0u && p.k_limit < p.Lk) ? p.k_limit : p.Lk;
+
+    const ulong q_batch_base = (ulong)b * p.Lq * p.Hq * D + (ulong)hq * D;
+    const ulong q_stride = (ulong)p.Hq * D;
+    const ulong kv_batch_base = (ulong)b * p.Lk * p.Hkv * D + (ulong)hkv * D;
+    const ulong kv_stride = (ulong)p.Hkv * D;
+
+    threadgroup float KV[BN * LD_KV];       // 8704 B (reused for Q stage, K tile, V tile)
+    threadgroup float Ss[4 * 8 * BN];       // 4096 B
+    threadgroup float Os[4 * 8 * D];        // 8192 B
+    threadgroup float row_m[4][8];
+    threadgroup float row_l[4][8];
+    threadgroup float row_alpha[4][8];
+
+    threadgroup float *Ss_sg = Ss + sg * (8 * BN);
+    threadgroup float *Os_sg = Os + sg * (8 * D);
+
+    // Stage Q[BM, 64] into KV, pre-multiplied by scale
+    for (uint idx = tid; idx < BM * D; idx += 128) {
+        const uint r = idx >> 6;
+        const uint d = idx & 63u;
+        const uint gq = q0 + r;
+        KV[r * LD_KV + d] = (gq < p.Lq) ? (Q[q_batch_base + (ulong)gq * q_stride + d] * p.scale) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 q_frag[8];
+    UNROLL for (uint kk = 0; kk < 8; kk++) {
+        simdgroup_load(q_frag[kk], KV + (sg * 8) * LD_KV + kk * 8, LD_KV);
+    }
+
+    simdgroup_float8x8 o_frag[8];
+    UNROLL for (uint d = 0; d < 8; d++) {
+        o_frag[d] = simdgroup_float8x8(0.0f);
+    }
+
+    if (lane < 8) {
+        row_m[sg][lane] = -INFINITY;
+        row_l[sg][lane] = 0.0f;
+        row_alpha[sg][lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint lr = lane >> 2;   // 0..7 (8 query rows per simdgroup)
+    const uint lc = lane & 3u;   // 0..3 (4 lanes cooperate per query row)
+
+    for (uint k0 = 0; k0 < k_end; k0 += BN) {
+        // Load K[BN, 64]
+        for (uint idx = tid; idx < BN * D; idx += 128) {
+            const uint r = idx >> 6;
+            const uint d = idx & 63u;
+            const uint gk = k0 + r;
+            KV[r * LD_KV + d] = (gk < k_end) ? K[kv_batch_base + (ulong)gk * kv_stride + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S = Q @ K^T -> [8, 32] per simdgroup
+        simdgroup_float8x8 s_frag[4];
+        UNROLL for (uint j = 0; j < 4; j++) {
+            s_frag[j] = simdgroup_float8x8(0.0f);
+            UNROLL for (uint kk = 0; kk < 8; kk++) {
+                simdgroup_float8x8 k_frag;
+                simdgroup_load(k_frag, KV + (j * 8) * LD_KV + kk * 8, LD_KV, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_frag[j], q_frag[kk], k_frag, s_frag[j]);
+            }
+            simdgroup_store(s_frag[j], Ss_sg + j * 8, BN);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax across the 32 keys of this tile (4 lanes per row, 8 cols per lane)
+        float lmax = -INFINITY;
+        float vals[8];
+        UNROLL for (uint t = 0; t < 8; t++) {
+            const uint c = lc * 8 + t;
+            const float s = (k0 + c < k_end) ? Ss_sg[lr * BN + c] : -INFINITY;
+            vals[t] = s;
+            lmax = max(lmax, s);
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, 1));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 2));
+
+        const float m_old = row_m[sg][lr];
+        const float m_new = max(m_old, lmax);
+        const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+
+        float lsum = 0.0f;
+        UNROLL for (uint t = 0; t < 8; t++) {
+            const uint c = lc * 8 + t;
+            const float w = (k0 + c < k_end) ? exp(vals[t] - m_new) : 0.0f;
+            Ss_sg[lr * BN + c] = w;
+            lsum += w;
+        }
+        lsum += simd_shuffle_xor(lsum, 1);
+        lsum += simd_shuffle_xor(lsum, 2);
+
+        if (lc == 0) {
+            row_m[sg][lr] = m_new;
+            row_l[sg][lr] = row_l[sg][lr] * alpha + lsum;
+            row_alpha[sg][lr] = alpha;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Rescale O accumulator on tiles after k0 == 0
+        if (k0 > 0) {
+            UNROLL for (uint d = 0; d < 8; d++) {
+                simdgroup_store(o_frag[d], Os_sg + d * 8, D);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const float a = row_alpha[sg][lr];
+            UNROLL for (uint t = 0; t < 16; t++) {
+                const uint col = lc * 16 + t;
+                Os_sg[lr * D + col] *= a;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (uint d = 0; d < 8; d++) {
+                simdgroup_load(o_frag[d], Os_sg + d * 8, D);
+            }
+        }
+
+        // Load V[BN, 64] into KV (all threads done reading K)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < BN * D; idx += 128) {
+            const uint r = idx >> 6;
+            const uint d = idx & 63u;
+            const uint gk = k0 + r;
+            KV[r * LD_KV + d] = (gk < k_end) ? V[kv_batch_base + (ulong)gk * kv_stride + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O += P @ V
+        UNROLL for (uint j = 0; j < 4; j++) {
+            simdgroup_float8x8 p_frag;
+            simdgroup_load(p_frag, Ss_sg + j * 8, BN);
+            UNROLL for (uint d = 0; d < 8; d++) {
+                simdgroup_float8x8 v_frag;
+                simdgroup_load(v_frag, KV + (j * 8) * LD_KV + d * 8, LD_KV);
+                simdgroup_multiply_accumulate(o_frag[d], p_frag, v_frag, o_frag[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store normalized O
+    UNROLL for (uint d = 0; d < 8; d++) {
+        simdgroup_store(o_frag[d], Os_sg + d * 8, D);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gq = q0 + sg * 8 + lr;
+    if (gq < p.Lq) {
+        const float inv_l = (row_l[sg][lr] > 0.0f) ? (1.0f / row_l[sg][lr]) : 0.0f;
+        device float *o_ptr = O + q_batch_base + (ulong)gq * q_stride;
+        UNROLL for (uint t = 0; t < 16; t++) {
+            const uint col = lc * 16 + t;
+            o_ptr[col] = Os_sg[lr * D + col] * inv_l;
+        }
+    }
 }

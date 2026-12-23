@@ -246,9 +246,11 @@ pub const Engine = struct {
     p_silu: metal.Pipeline = .{},
     p_relu: metal.Pipeline = .{},
     p_add_scaled: metal.Pipeline = .{},
+    p_swiglu_mul: metal.Pipeline = .{},
     p_rope: metal.Pipeline = .{},
     p_qassmax: metal.Pipeline = .{},
     p_sdpa: metal.Pipeline = .{},
+    p_sdpa_flash_d64: metal.Pipeline = .{},
     p_transpose_rce: metal.Pipeline = .{},
     p_slice_kv_heads: metal.Pipeline = .{},
 
@@ -292,9 +294,11 @@ pub const Engine = struct {
             eng.p_silu = try eng.dev.pipeline("silu_inplace", diag);
             eng.p_relu = try eng.dev.pipeline("relu_inplace", diag);
             eng.p_add_scaled = try eng.dev.pipeline("add_scaled", diag);
+            eng.p_swiglu_mul = try eng.dev.pipeline("swiglu_mul", diag);
             eng.p_rope = try eng.dev.pipeline("rope_1d", diag);
             eng.p_qassmax = try eng.dev.pipeline("qassmax_apply", diag);
             eng.p_sdpa = try eng.dev.pipeline("sdpa_batched", diag);
+            eng.p_sdpa_flash_d64 = try eng.dev.pipeline("sdpa_flash_d64", diag);
             eng.p_transpose_rce = try eng.dev.pipeline("transpose_rce", diag);
             eng.p_slice_kv_heads = try eng.dev.pipeline("slice_kv_heads", diag);
         }
@@ -313,9 +317,11 @@ pub const Engine = struct {
         self.p_silu.deinit();
         self.p_relu.deinit();
         self.p_add_scaled.deinit();
+        self.p_swiglu_mul.deinit();
         self.p_rope.deinit();
         self.p_qassmax.deinit();
         self.p_sdpa.deinit();
+        self.p_sdpa_flash_d64.deinit();
         self.p_transpose_rce.deinit();
         self.p_slice_kv_heads.deinit();
         self.dummy_buf.deinit();
@@ -599,20 +605,35 @@ pub const Engine = struct {
         eps: f32,
         diag: *metal.Diag,
     ) !void {
+        return self.rmsNormClamp(x, w, y, rows, dim, eps, false, diag);
+    }
+
+    pub fn rmsNormClamp(
+        self: *Engine,
+        x: metal.Buffer,
+        w: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        clamp_eps: bool,
+        diag: *metal.Diag,
+    ) !void {
         if (rows == 0) return;
         if (self.dev.is_cpu) {
             const xs = x.slice(f32);
             const ys = y.slice(f32);
             const ws = if (w) |wb| wb.slice(f32) else null;
-            const Ctx = struct { xs: []const f32, ys: []f32, ws: ?[]const f32, dim: usize, eps: f32 };
-            self.pool.parallelFor(rows, 16, Ctx{ .xs = xs, .ys = ys, .ws = ws, .dim = dim, .eps = eps }, struct {
+            const Ctx = struct { xs: []const f32, ys: []f32, ws: ?[]const f32, dim: usize, eps: f32, clamp_eps: bool };
+            self.pool.parallelFor(rows, 16, Ctx{ .xs = xs, .ys = ys, .ws = ws, .dim = dim, .eps = eps, .clamp_eps = clamp_eps }, struct {
                 fn run(c: Ctx, s: usize, e: usize) void {
                     for (s..e) |r| {
                         const xr = c.xs[r * c.dim .. (r + 1) * c.dim];
                         const yr = c.ys[r * c.dim .. (r + 1) * c.dim];
                         var vsum: f32 = 0;
                         for (xr) |v| vsum += v * v;
-                        const inv_rms = 1.0 / @sqrt(vsum / @as(f32, @floatFromInt(c.dim)) + c.eps);
+                        const mean_sq = vsum / @as(f32, @floatFromInt(c.dim));
+                        const inv_rms = 1.0 / @sqrt(if (c.clamp_eps) @max(mean_sq, c.eps) else (mean_sq + c.eps));
                         for (0..c.dim) |j| {
                             var out = xr[j] * inv_rms;
                             if (c.ws) |wv| out *= wv[j];
@@ -624,7 +645,8 @@ pub const Engine = struct {
             return;
         }
         const enc = try self.ensureEncoder(diag);
-        const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = if (w != null) 1 else 0 };
+        const flags: u32 = (@as(u32, if (w != null) 1 else 0)) | (@as(u32, if (clamp_eps) 2 else 0));
+        const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = flags };
         enc.setPipeline(self.p_rms_norm);
         enc.setBuffer(x, 0, 0);
         enc.setBuffer(w orelse self.dummy_buf, 0, 1);
@@ -682,6 +704,32 @@ pub const Engine = struct {
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
     }
 
+    pub fn swigluMul(self: *Engine, gate: metal.Buffer, val: metal.Buffer, out: metal.Buffer, n: usize, diag: *metal.Diag) !void {
+        if (n == 0) return;
+        if (self.dev.is_cpu) {
+            const gs = gate.slice(f32)[0..n];
+            const vs = val.slice(f32)[0..n];
+            const os = out.slice(f32)[0..n];
+            const Ctx = struct { gs: []const f32, vs: []const f32, os: []f32 };
+            self.pool.parallelFor(n, 4096, Ctx{ .gs = gs, .vs = vs, .os = os }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |i| {
+                        const g = c.gs[i];
+                        c.os[i] = (g / (1.0 + @exp(-g))) * c.vs[i];
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_swiglu_mul);
+        enc.setBuffer(gate, 0, 0);
+        enc.setBuffer(val, 0, 1);
+        enc.setBuffer(out, 0, 2);
+        enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 3);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+    }
+
     pub fn rope1d(self: *Engine, x: metal.Buffer, B: usize, L: usize, H: usize, D: usize, base: f32, interleaved: bool, diag: *metal.Diag) !void {
         if (B * L == 0) return;
         if (self.dev.is_cpu) {
@@ -733,15 +781,26 @@ pub const Engine = struct {
     }
 
     pub fn qassmaxApply(self: *Engine, q: metal.Buffer, base_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, diag: *metal.Diag) !void {
+        const mode: u32 = if (q_mod != null) 1 else 0;
+        return self.qassmaxApplyMode(q, base_scale, q_mod, BL, H, D, mode, diag);
+    }
+
+    pub fn qassmaxApplyMode(self: *Engine, q: metal.Buffer, base_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, mode: u32, diag: *metal.Diag) !void {
         const total = BL * H * D;
         if (total == 0) return;
         if (self.dev.is_cpu) {
             const qs = q.slice(f32)[0..total];
             const bs = base_scale.slice(f32)[0 .. H * D];
             const qm = if (q_mod) |mb| mb.slice(f32)[0..total] else null;
+            const ln2: f32 = 0.6931471805599453;
+            const inv_ln2: f32 = 1.4426950408889634;
             for (0..total) |i| {
                 var s = bs[i % (H * D)];
-                if (qm) |m| s *= (1.0 + std.math.tanh(m[i]));
+                if (mode == 1) {
+                    if (qm) |m| s *= (1.0 + std.math.tanh(m[i]));
+                } else if (mode == 2) {
+                    if (qm) |m| s *= @exp(ln2 * std.math.tanh(m[i] * inv_ln2));
+                }
                 qs[i] *= s;
             }
             return;
@@ -751,7 +810,7 @@ pub const Engine = struct {
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(base_scale, 0, 1);
         enc.setBuffer(q_mod orelse self.dummy_buf, 0, 2);
-        enc.setValue(QassmaxParams{ .BL = @intCast(BL), .H = @intCast(H), .D = @intCast(D), .has_qmod = if (q_mod != null) 1 else 0 }, 3);
+        enc.setValue(QassmaxParams{ .BL = @intCast(BL), .H = @intCast(H), .D = @intCast(D), .has_qmod = mode }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
     }
 
@@ -855,7 +914,27 @@ pub const Engine = struct {
             }.run);
             return;
         }
+        const k_end = if (k_limit > 0 and k_limit < Lk) k_limit else Lk;
         const enc = try self.ensureEncoder(diag);
+        if (D == 64 and Lq >= 32 and k_end >= 64) {
+            enc.setPipeline(self.p_sdpa_flash_d64);
+            enc.setBuffer(q, 0, 0);
+            enc.setBuffer(k, 0, 1);
+            enc.setBuffer(v, 0, 2);
+            enc.setBuffer(o, 0, 3);
+            enc.setValue(SdpaParams{
+                .B = @intCast(B),
+                .Lq = @intCast(Lq),
+                .Lk = @intCast(Lk),
+                .Hq = @intCast(Hq),
+                .Hkv = @intCast(Hkv),
+                .D = @intCast(D),
+                .scale = scale,
+                .k_limit = @intCast(k_limit),
+            }, 4);
+            enc.dispatchGroups(.{ .width = (Lq + 31) / 32, .height = Hq, .depth = B }, .{ .width = 128, .height = 1, .depth = 1 });
+            return;
+        }
         enc.setPipeline(self.p_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
@@ -1209,4 +1288,127 @@ test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
     try gpu.transposeRce(x_g, tr_g, 4, 5, 8, &diag);
     try gpu.sync(&diag);
     for (0..4 * 5 * 8) |i| try std.testing.expectEqual(tr_c.slice(f32)[i], tr_g.slice(f32)[i]);
+
+    // 6. swigluMul, rmsNormClamp, qassmaxApplyMode(2) parity
+    const sw_c = try cpu.allocF32(M * K, &diag);
+    defer sw_c.deinit();
+    const sw_g = try gpu.allocF32(M * K, &diag);
+    defer sw_g.deinit();
+    try cpu.swigluMul(x_c, y_c, sw_c, M * K, &diag);
+    try gpu.swigluMul(x_g, y_g, sw_g, M * K, &diag);
+    try gpu.sync(&diag);
+    var rel_num: f64 = 0;
+    var rel_den: f64 = 0;
+    for (0..M * K) |i| {
+        const d: f64 = sw_c.slice(f32)[i] - sw_g.slice(f32)[i];
+        rel_num += d * d;
+        rel_den += @as(f64, sw_c.slice(f32)[i]) * sw_c.slice(f32)[i];
+    }
+    try std.testing.expect(@sqrt(rel_num / (rel_den + 1e-30)) < 1e-5);
+
+    const rn_c = try cpu.allocF32(M * K, &diag);
+    defer rn_c.deinit();
+    const rn_g = try gpu.allocF32(M * K, &diag);
+    defer rn_g.deinit();
+    try cpu.rmsNormClamp(x_c, null, rn_c, M, K, 1.1920929e-7, true, &diag);
+    try gpu.rmsNormClamp(x_g, null, rn_g, M, K, 1.1920929e-7, true, &diag);
+    try gpu.sync(&diag);
+    rel_num = 0;
+    rel_den = 0;
+    for (0..M * K) |i| {
+        const d: f64 = rn_c.slice(f32)[i] - rn_g.slice(f32)[i];
+        rel_num += d * d;
+        rel_den += @as(f64, rn_c.slice(f32)[i]) * rn_c.slice(f32)[i];
+    }
+    try std.testing.expect(@sqrt(rel_num / (rel_den + 1e-30)) < 1e-5);
+
+    // Bounded QASSMax mode 2
+    const qm_c = try cpu.allocF32(2 * 4 * 8, &diag);
+    defer qm_c.deinit();
+    const qm_g = try gpu.allocF32(2 * 4 * 8, &diag);
+    defer qm_g.deinit();
+    const qb_c = try cpu.allocF32(4 * 8, &diag);
+    defer qb_c.deinit();
+    const qb_g = try gpu.allocF32(4 * 8, &diag);
+    defer qb_g.deinit();
+    const qin_c = try cpu.allocF32(2 * 4 * 8, &diag);
+    defer qin_c.deinit();
+    const qin_g = try gpu.allocF32(2 * 4 * 8, &diag);
+    defer qin_g.deinit();
+    for (0..2 * 4 * 8) |i| {
+        const v = (rand.float(f32) - 0.5) * 3.0;
+        const m = (rand.float(f32) - 0.5) * 4.0;
+        qin_c.slice(f32)[i] = v;
+        qin_g.slice(f32)[i] = v;
+        qm_c.slice(f32)[i] = m;
+        qm_g.slice(f32)[i] = m;
+    }
+    for (0..4 * 8) |i| {
+        const b = 0.5 + rand.float(f32) * 2.0;
+        qb_c.slice(f32)[i] = b;
+        qb_g.slice(f32)[i] = b;
+    }
+    try cpu.qassmaxApplyMode(qin_c, qb_c, qm_c, 2, 4, 8, 2, &diag);
+    try gpu.qassmaxApplyMode(qin_g, qb_g, qm_g, 2, 4, 8, 2, &diag);
+    try gpu.sync(&diag);
+    rel_num = 0;
+    rel_den = 0;
+    for (0..2 * 4 * 8) |i| {
+        const d: f64 = qin_c.slice(f32)[i] - qin_g.slice(f32)[i];
+        rel_num += d * d;
+        rel_den += @as(f64, qin_c.slice(f32)[i]) * qin_c.slice(f32)[i];
+    }
+    try std.testing.expect(@sqrt(rel_num / (rel_den + 1e-30)) < 1e-5);
+
+    // 7. FlashAttention-2 D=64 tiled SDPA parity (MHA & GQA, Lq=96, Lk=128, k_limit=100)
+    const fB: usize = 2;
+    const fLq: usize = 96;
+    const fLk: usize = 128;
+    const fHq: usize = 4;
+    const fD: usize = 64;
+    inline for ([_]usize{ 4, 2 }) |fHkv| {
+        const fq_c = try cpu.allocF32(fB * fLq * fHq * fD, &diag);
+        defer fq_c.deinit();
+        const fk_c = try cpu.allocF32(fB * fLk * fHkv * fD, &diag);
+        defer fk_c.deinit();
+        const fv_c = try cpu.allocF32(fB * fLk * fHkv * fD, &diag);
+        defer fv_c.deinit();
+        const fo_c = try cpu.allocF32(fB * fLq * fHq * fD, &diag);
+        defer fo_c.deinit();
+
+        const fq_g = try gpu.allocF32(fB * fLq * fHq * fD, &diag);
+        defer fq_g.deinit();
+        const fk_g = try gpu.allocF32(fB * fLk * fHkv * fD, &diag);
+        defer fk_g.deinit();
+        const fv_g = try gpu.allocF32(fB * fLk * fHkv * fD, &diag);
+        defer fv_g.deinit();
+        const fo_g = try gpu.allocF32(fB * fLq * fHq * fD, &diag);
+        defer fo_g.deinit();
+
+        for (0..fB * fLq * fHq * fD) |i| {
+            const v = (rand.float(f32) - 0.5) * 1.5;
+            fq_c.slice(f32)[i] = v;
+            fq_g.slice(f32)[i] = v;
+        }
+        for (0..fB * fLk * fHkv * fD) |i| {
+            const vk = (rand.float(f32) - 0.5) * 1.5;
+            const vv = (rand.float(f32) - 0.5) * 1.5;
+            fk_c.slice(f32)[i] = vk;
+            fk_g.slice(f32)[i] = vk;
+            fv_c.slice(f32)[i] = vv;
+            fv_g.slice(f32)[i] = vv;
+        }
+        const fscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(fD)));
+        try cpu.sdpaBatched(fq_c, fk_c, fv_c, fo_c, fB, fLq, fLk, fHq, fHkv, fD, fscale, 100, &diag);
+        try gpu.sdpaBatched(fq_g, fk_g, fv_g, fo_g, fB, fLq, fLk, fHq, fHkv, fD, fscale, 100, &diag);
+        try gpu.sync(&diag);
+        rel_num = 0;
+        rel_den = 0;
+        for (0..fB * fLq * fHq * fD) |i| {
+            const d: f64 = fo_c.slice(f32)[i] - fo_g.slice(f32)[i];
+            rel_num += d * d;
+            rel_den += @as(f64, fo_c.slice(f32)[i]) * fo_c.slice(f32)[i];
+        }
+        try std.testing.expect(@sqrt(rel_num / (rel_den + 1e-30)) < 1e-5);
+    }
 }

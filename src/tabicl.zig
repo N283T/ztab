@@ -33,6 +33,7 @@ pub const Config = struct {
     icl_nhead: usize = 8,
     ff_factor: usize = 2,
     bias_free_ln: bool = false,
+    is_nano: bool = false,
 };
 
 const LayerNormWeights = struct {
@@ -118,6 +119,10 @@ pub const Model = struct {
     pub fn load(allocator: Allocator, eng: *compute.Engine, path: []const u8, diag: *metal.Diag) !Model {
         var store = try st.Store.open(allocator, path);
         defer store.deinit();
+
+        if (store.has("x_embed.weight")) {
+            return loadNano(allocator, eng, &store, diag);
+        }
 
         var cfg: Config = .{};
         // Infer config directly from safetensors tensor shapes (works even without metadata)
@@ -323,18 +328,44 @@ pub const Model = struct {
         // ====================================================================
         // Stage 1: ColEmbedding (B = G feature groups, seq_len = T, dim = E)
         // ====================================================================
+        const x_in = if (self.cfg.is_nano) blk: {
+            const buf = try self.allocator.alloc(f32, T * H);
+            for (0..H) |c| {
+                var sum: f64 = 0.0;
+                for (0..n_train) |r| sum += @floatCast(x_all[r * H + c]);
+                const mean: f64 = sum / @as(f64, @floatFromInt(@max(@as(usize, 1), n_train)));
+                var vsum: f64 = 0.0;
+                for (0..n_train) |r| {
+                    const d = @as(f64, @floatCast(x_all[r * H + c])) - mean;
+                    vsum += d * d;
+                }
+                const sd: f64 = @sqrt(vsum / @as(f64, @floatFromInt(@max(@as(usize, 1), n_train))));
+                const denom: f64 = sd + 1e-8;
+                for (0..T) |r| buf[r * H + c] = @floatCast((@as(f64, @floatCast(x_all[r * H + c])) - mean) / denom);
+            }
+            break :blk buf;
+        } else null;
+        defer if (x_in) |b| self.allocator.free(b);
+        const x_src: []const f32 = x_in orelse x_all;
+
         const grouped_buf = try eng.allocF32Uninit(G * T * gsz, diag);
         defer grouped_buf.deinit();
         {
             const dst = grouped_buf.slice(f32);
             for (0..G) |g| {
-                // TabICL circular permutation: (g + 2^k) % H for k = 0..gsz-1
+                // TabICL v2: (g + 2^k) % H; NanoTabICLv2: (g + 2^k - 1) % H
                 var cols: [8]usize = undefined;
-                for (0..gsz) |k| cols[k] = (g + (@as(usize, 1) << @intCast(k))) % H;
+                for (0..gsz) |k| {
+                    const shift = if (self.cfg.is_nano)
+                        (@as(usize, 1) << @intCast(k)) - 1
+                    else
+                        (@as(usize, 1) << @intCast(k));
+                    cols[k] = (g + shift) % H;
+                }
                 for (0..T) |r| {
                     const out_off = (g * T + r) * gsz;
                     for (0..gsz) |k| {
-                        dst[out_off + k] = x_all[r * H + cols[k]];
+                        dst[out_off + k] = x_src[r * H + cols[k]];
                     }
                 }
             }
@@ -916,6 +947,275 @@ fn loadSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
     }
 
     return .{ .q = out[0], .k = out[1], .v = out[2] };
+}
+
+fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, diag: *metal.Diag) !Model {
+    var cfg: Config = .{ .is_nano = true };
+    const in_info = store.get("x_embed.weight") orelse return error.InvalidCheckpoint;
+    cfg.embed_dim = in_info.shape[0];
+    cfg.col_feature_group_size = in_info.shape[1];
+
+    const ind_info = store.get("col_blocks.0.inducing_vectors") orelse return error.InvalidCheckpoint;
+    cfg.col_num_inds = ind_info.shape[ind_info.ndim - 2];
+
+    const cls_info = store.get("row_cls_tokens") orelse return error.InvalidCheckpoint;
+    cfg.row_num_cls = cls_info.shape[cls_info.ndim - 2];
+
+    const dec2_info = store.get("out_mlp.2.weight") orelse return error.InvalidCheckpoint;
+    const y_info = store.get("y_embed_in.weight") orelse return error.InvalidCheckpoint;
+    if (y_info.shape[1] == 1) {
+        cfg.max_classes = 0;
+        cfg.num_quantiles = dec2_info.shape[0];
+    } else {
+        cfg.max_classes = y_info.shape[1];
+        cfg.num_quantiles = 0;
+    }
+
+    // Count blocks dynamically
+    var n_col: usize = 0;
+    while (true) : (n_col += 1) {
+        var b: [64]u8 = undefined;
+        if (!store.has(std.fmt.bufPrint(&b, "col_blocks.{d}.inducing_vectors", .{n_col}) catch unreachable)) break;
+    }
+    var n_row: usize = 0;
+    while (true) : (n_row += 1) {
+        var b: [64]u8 = undefined;
+        if (!store.has(std.fmt.bufPrint(&b, "row_blocks.{d}.in_proj_weight", .{n_row}) catch unreachable)) break;
+    }
+    var n_icl: usize = 0;
+    while (true) : (n_icl += 1) {
+        var b: [64]u8 = undefined;
+        if (!store.has(std.fmt.bufPrint(&b, "icl_blocks.{d}.in_proj_weight", .{n_icl}) catch unreachable)) break;
+    }
+    cfg.col_num_blocks = n_col;
+    cfg.row_num_blocks = n_row;
+    cfg.icl_num_blocks = n_icl;
+
+    if (store.getMeta("config")) |cfg_json| {
+        if (std.json.parseFromSlice(std.json.Value, allocator, cfg_json, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                const obj = parsed.value.object;
+                if (obj.get("col_nhead")) |v| if (v == .integer) {
+                    cfg.col_nhead = @intCast(v.integer);
+                };
+                if (obj.get("row_nhead")) |v| if (v == .integer) {
+                    cfg.row_nhead = @intCast(v.integer);
+                };
+                if (obj.get("icl_nhead")) |v| if (v == .integer) {
+                    cfg.icl_nhead = @intCast(v.integer);
+                };
+            }
+        } else |_| {}
+    }
+
+    const col_in_linear = try eng.loadLinear(store, "x_embed.weight", "x_embed.bias", diag);
+    errdefer col_in_linear.deinit();
+    const col_y_w = (try store.readF32Alloc(allocator, "y_embed_in.weight")).data;
+    errdefer allocator.free(col_y_w);
+    const col_y_b = (try store.readF32Alloc(allocator, "y_embed_in.bias")).data;
+    errdefer allocator.free(col_y_b);
+
+    const col_blocks = try allocator.alloc(IsabBlock, cfg.col_num_blocks);
+    var col_loaded: usize = 0;
+    errdefer {
+        for (col_blocks[0..col_loaded]) |b| b.deinit();
+        allocator.free(col_blocks);
+    }
+    for (0..cfg.col_num_blocks) |i| {
+        var b1: [128]u8 = undefined;
+        var b2: [128]u8 = undefined;
+        var b3: [128]u8 = undefined;
+        const ind_vectors = try eng.loadF32Tensor(store, std.fmt.bufPrint(&b1, "col_blocks.{d}.inducing_vectors", .{i}) catch unreachable, diag);
+        errdefer ind_vectors.deinit();
+        const attn1 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b2, "col_blocks.{d}.tfm1", .{i}) catch unreachable, diag);
+        errdefer attn1.deinit();
+        const attn2 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b3, "col_blocks.{d}.tfm2", .{i}) catch unreachable, diag);
+        col_blocks[i] = .{ .ind_vectors = ind_vectors, .attn1 = attn1, .attn2 = attn2 };
+        col_loaded += 1;
+    }
+
+    const row_cls_tokens = try eng.loadF32Tensor(store, "row_cls_tokens", diag);
+    errdefer row_cls_tokens.deinit();
+    const row_out_ln = try loadLn(eng, store, "row_ln", diag);
+    errdefer row_out_ln.deinit();
+
+    const row_blocks = try allocator.alloc(MhaBlock, cfg.row_num_blocks);
+    var row_loaded: usize = 0;
+    errdefer {
+        for (row_blocks[0..row_loaded]) |b| b.deinit();
+        allocator.free(row_blocks);
+    }
+    for (0..cfg.row_num_blocks) |i| {
+        var b1: [128]u8 = undefined;
+        row_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "row_blocks.{d}", .{i}) catch unreachable, diag);
+        row_loaded += 1;
+    }
+
+    const icl_y_w = (try store.readF32Alloc(allocator, "y_embed_icl.weight")).data;
+    errdefer allocator.free(icl_y_w);
+    const icl_y_b = (try store.readF32Alloc(allocator, "y_embed_icl.bias")).data;
+    errdefer allocator.free(icl_y_b);
+
+    const icl_blocks = try allocator.alloc(MhaBlock, cfg.icl_num_blocks);
+    var icl_loaded: usize = 0;
+    errdefer {
+        for (icl_blocks[0..icl_loaded]) |b| b.deinit();
+        allocator.free(icl_blocks);
+    }
+    for (0..cfg.icl_num_blocks) |i| {
+        var b1: [128]u8 = undefined;
+        icl_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "icl_blocks.{d}", .{i}) catch unreachable, diag);
+        icl_loaded += 1;
+    }
+
+    const icl_ln = try loadLn(eng, store, "out_ln", diag);
+    errdefer icl_ln.deinit();
+    const icl_dec0 = try eng.loadLinear(store, "out_mlp.0.weight", "out_mlp.0.bias", diag);
+    errdefer icl_dec0.deinit();
+    const icl_dec2 = try eng.loadLinear(store, "out_mlp.2.weight", "out_mlp.2.bias", diag);
+
+    return .{
+        .allocator = allocator,
+        .cfg = cfg,
+        .col_in_linear = col_in_linear,
+        .col_y_w = col_y_w,
+        .col_y_b = col_y_b,
+        .col_blocks = col_blocks,
+        .row_cls_tokens = row_cls_tokens,
+        .row_blocks = row_blocks,
+        .row_out_ln = row_out_ln,
+        .icl_y_w = icl_y_w,
+        .icl_y_b = icl_y_b,
+        .icl_blocks = icl_blocks,
+        .icl_ln = icl_ln,
+        .icl_dec0 = icl_dec0,
+        .icl_dec2 = icl_dec2,
+    };
+}
+
+fn loadNanoSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !struct { q: compute.Linear, k: compute.Linear, v: compute.Linear } {
+    var wbuf: [160]u8 = undefined;
+    var bbuf: [160]u8 = undefined;
+    const wk = std.fmt.bufPrint(&wbuf, "{s}.in_proj_weight", .{prefix}) catch unreachable;
+    const bk = std.fmt.bufPrint(&bbuf, "{s}.in_proj_bias", .{prefix}) catch unreachable;
+    const winfo = store.get(wk) orelse return error.TensorNotFound;
+    const E = winfo.shape[1];
+    if (winfo.shape[0] != 3 * E) return error.ShapeMismatch;
+
+    const full_w = try std.heap.smp_allocator.alloc(f32, 3 * E * E);
+    defer std.heap.smp_allocator.free(full_w);
+    _ = try store.readF32Into(wk, full_w);
+
+    var full_b: ?[]f32 = null;
+    defer if (full_b) |fb| std.heap.smp_allocator.free(fb);
+    if (store.has(bk)) {
+        full_b = try std.heap.smp_allocator.alloc(f32, 3 * E);
+        _ = try store.readF32Into(bk, full_b.?);
+    }
+
+    var out: [3]compute.Linear = undefined;
+    var loaded: usize = 0;
+    errdefer for (out[0..loaded]) |l| l.deinit();
+    for (0..3) |s| {
+        const weight = try eng.makeWeightFromF32(full_w[s * E * E .. (s + 1) * E * E], E, E, diag);
+        errdefer weight.deinit();
+        var bias_buf: ?metal.Buffer = null;
+        if (full_b) |fb| {
+            const bb = try eng.allocF32Uninit(E, diag);
+            @memcpy(bb.slice(f32)[0..E], fb[s * E .. (s + 1) * E]);
+            bias_buf = bb;
+        }
+        out[s] = .{ .w = weight, .b = bias_buf };
+        loaded += 1;
+    }
+    return .{ .q = out[0], .k = out[1], .v = out[2] };
+}
+
+fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !MhaBlock {
+    var k1: [160]u8 = undefined;
+    var k2: [160]u8 = undefined;
+
+    const norm1 = try loadLn(eng, store, std.fmt.bufPrint(&k1, "{s}.ln_attn", .{prefix}) catch unreachable, diag);
+    errdefer norm1.deinit();
+    const norm2 = try loadLn(eng, store, std.fmt.bufPrint(&k1, "{s}.ln_mlp", .{prefix}) catch unreachable, diag);
+    errdefer norm2.deinit();
+
+    const qkv = try loadNanoSplitQkv(eng, store, prefix, diag);
+    errdefer {
+        qkv.q.deinit();
+        qkv.k.deinit();
+        qkv.v.deinit();
+    }
+
+    const out_proj = try eng.loadLinear(
+        store,
+        std.fmt.bufPrint(&k1, "{s}.out_proj.weight", .{prefix}) catch unreachable,
+        std.fmt.bufPrint(&k2, "{s}.out_proj.bias", .{prefix}) catch unreachable,
+        diag,
+    );
+    errdefer out_proj.deinit();
+
+    const linear1 = try eng.loadLinear(
+        store,
+        std.fmt.bufPrint(&k1, "{s}.mlp.0.weight", .{prefix}) catch unreachable,
+        std.fmt.bufPrint(&k2, "{s}.mlp.0.bias", .{prefix}) catch unreachable,
+        diag,
+    );
+    errdefer linear1.deinit();
+
+    const linear2 = try eng.loadLinear(
+        store,
+        std.fmt.bufPrint(&k1, "{s}.mlp.2.weight", .{prefix}) catch unreachable,
+        std.fmt.bufPrint(&k2, "{s}.mlp.2.bias", .{prefix}) catch unreachable,
+        diag,
+    );
+    errdefer linear2.deinit();
+
+    var ssmax: ?QassmaxWeights = null;
+    const ss_probe = std.fmt.bufPrint(&k1, "{s}.ssmax_layer.base_mlp.0.weight", .{prefix}) catch unreachable;
+    if (store.has(ss_probe)) {
+        const base_fc1 = try eng.loadLinear(
+            store,
+            std.fmt.bufPrint(&k1, "{s}.ssmax_layer.base_mlp.0.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.ssmax_layer.base_mlp.0.bias", .{prefix}) catch unreachable,
+            diag,
+        );
+        errdefer base_fc1.deinit();
+        const base_fc2 = try eng.loadLinear(
+            store,
+            std.fmt.bufPrint(&k1, "{s}.ssmax_layer.base_mlp.2.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.ssmax_layer.base_mlp.2.bias", .{prefix}) catch unreachable,
+            diag,
+        );
+        errdefer base_fc2.deinit();
+        const query_fc1 = try eng.loadLinear(
+            store,
+            std.fmt.bufPrint(&k1, "{s}.ssmax_layer.query_mlp.0.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.ssmax_layer.query_mlp.0.bias", .{prefix}) catch unreachable,
+            diag,
+        );
+        errdefer query_fc1.deinit();
+        const query_fc2 = try eng.loadLinear(
+            store,
+            std.fmt.bufPrint(&k1, "{s}.ssmax_layer.query_mlp.2.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.ssmax_layer.query_mlp.2.bias", .{prefix}) catch unreachable,
+            diag,
+        );
+        ssmax = .{ .base_fc1 = base_fc1, .base_fc2 = base_fc2, .query_fc1 = query_fc1, .query_fc2 = query_fc2 };
+    }
+
+    return .{
+        .norm1 = norm1,
+        .norm2 = norm2,
+        .q_proj = qkv.q,
+        .k_proj = qkv.k,
+        .v_proj = qkv.v,
+        .out_proj = out_proj,
+        .linear1 = linear1,
+        .linear2 = linear2,
+        .ssmax = ssmax,
+    };
 }
 
 fn loadMhaBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !MhaBlock {
