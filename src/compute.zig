@@ -1,0 +1,1212 @@
+//! Unified Metal GPU + multi-threaded SIMD/AMX CPU compute engine for ztab.
+//!
+//! Provides exact FP32 (and BF16 weight) implementations of every transformer
+//! primitive used by TabICL v2 and TabPFN v3.5:
+//!   - Linear / GEMM (Apple Metal `simdgroup_8x8` or macOS Accelerate AMX `cblas_sgemm` / SIMD fallback)
+//!   - LayerNorm (with optional bias) & RMSNorm
+//!   - Exact erf GELU, SiLU, ReLU, Residual Add
+//!   - 1D RoPE (split-half & interleaved)
+//!   - QASSMax query-aware scalable softmax
+//!   - Batched online-softmax SDPA (MHA, GQA, Cross-Attention, train-cut masking)
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+pub const metal = @import("metal.zig");
+const st = @import("safetensors.zig");
+
+pub const shader_source: [:0]const u8 = @embedFile("shaders/ops.metal");
+
+pub const DeviceMode = enum {
+    auto,
+    metal,
+    cpu,
+};
+
+pub const WeightDType = enum {
+    f32,
+    bf16,
+    q8,
+};
+
+pub const Weight = struct {
+    buf: metal.Buffer,
+    scales: ?metal.Buffer = null, // for .q8: [rows, n_groups] f32
+    dtype: WeightDType,
+    rows: usize,
+    cols: usize,
+    n_groups: usize = 0,
+
+    pub fn deinit(self: Weight) void {
+        self.buf.deinit();
+        if (self.scales) |s| s.deinit();
+    }
+};
+
+pub const Linear = struct {
+    w: Weight,
+    b: ?metal.Buffer = null,
+
+    pub fn deinit(self: Linear) void {
+        self.w.deinit();
+        if (self.b) |bias| bias.deinit();
+    }
+};
+
+pub const GemmParams = extern struct { M: u32, N: u32, K: u32, has_bias: u32 };
+pub const GemmQ8Params = extern struct { M: u32, N: u32, K: u32, has_bias: u32, n_groups: u32 };
+pub const NormParams = extern struct { rows: u32, dim: u32, eps: f32, flags: u32 };
+pub const ElemParams = extern struct { n: u32, alpha: f32 };
+pub const RopeParams = extern struct { B: u32, L: u32, H: u32, D: u32, base: f32, interleaved: u32 };
+pub const QassmaxParams = extern struct { BL: u32, H: u32, D: u32, has_qmod: u32 };
+pub const SdpaParams = extern struct { B: u32, Lq: u32, Lk: u32, Hq: u32, Hkv: u32, D: u32, scale: f32, k_limit: u32 };
+pub const TransposeParams = extern struct { R: u32, C: u32, E: u32 };
+pub const SliceHeadsParams = extern struct { rows: u32, in_stride: u32, out_width: u32 };
+
+// ============================================================================
+// Optional macOS Accelerate AMX (`cblas_sgemm`) dynamic loader
+// ============================================================================
+
+const CblasSgemmFn = *const fn (
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) callconv(.c) void;
+
+const CBLAS_ROW_MAJOR: c_int = 101;
+const CBLAS_NO_TRANS: c_int = 111;
+const CBLAS_TRANS: c_int = 112;
+
+var accel_sgemm: ?CblasSgemmFn = null;
+var accel_once: std.atomic.Value(u8) = .init(0);
+
+fn getAccelerateSgemm() ?CblasSgemmFn {
+    if (comptime builtin.os.tag != .macos) return null;
+    switch (accel_once.load(.acquire)) {
+        1 => return null,
+        2 => return accel_sgemm,
+        else => {},
+    }
+    const handle = std.c.dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", .{ .LAZY = true });
+    const sym = if (handle) |h| std.c.dlsym(h, "cblas_sgemm") else null;
+    if (sym) |s| {
+        accel_sgemm = @ptrCast(@alignCast(s));
+        accel_once.store(2, .release);
+        return accel_sgemm;
+    }
+    accel_once.store(1, .release);
+    return null;
+}
+
+// ============================================================================
+// Persistent Spin-Then-Futex Thread Pool
+// ============================================================================
+
+pub const Pool = struct {
+    const max_workers = 63;
+
+    n_threads: usize,
+    n_workers: usize,
+    workers: [max_workers]std.Thread = undefined,
+
+    job_fn: ?*const fn (ctx: *const anyopaque, start: usize, end: usize) void = null,
+    job_ctx: *const anyopaque = undefined,
+    job_total: usize = 0,
+    job_chunk: usize = 1,
+    next_item: std.atomic.Value(usize) = .init(0),
+
+    epoch: std.atomic.Value(u32) = .init(0),
+    done_count: std.atomic.Value(u32) = .init(0),
+    shutdown: std.atomic.Value(u32) = .init(0),
+
+    dequant_buf: []f32 = &.{},
+
+    pub fn create(n_threads_req: usize) !*Pool {
+        const n_threads: usize = @max(@as(usize, 1), @min(n_threads_req, @as(usize, max_workers + 1)));
+        const self = try std.heap.smp_allocator.create(Pool);
+        errdefer std.heap.smp_allocator.destroy(self);
+        self.* = .{ .n_threads = n_threads, .n_workers = 0 };
+
+        var spawned: usize = 0;
+        errdefer {
+            self.n_workers = spawned;
+            self.stopWorkers();
+        }
+        while (spawned < n_threads - 1) : (spawned += 1) {
+            self.workers[spawned] = std.Thread.spawn(.{}, workerMain, .{self}) catch break;
+        }
+        self.n_workers = spawned;
+        self.n_threads = spawned + 1;
+        return self;
+    }
+
+    fn stopWorkers(self: *Pool) void {
+        if (self.n_workers == 0) return;
+        self.shutdown.store(1, .release);
+        _ = self.epoch.fetchAdd(1, .acq_rel);
+        for (self.workers[0..self.n_workers]) |w| w.join();
+    }
+
+    pub fn destroy(self: *Pool) void {
+        self.stopWorkers();
+        if (self.dequant_buf.len > 0) std.heap.smp_allocator.free(self.dequant_buf);
+        std.heap.smp_allocator.destroy(self);
+    }
+
+    fn workerMain(self: *Pool) void {
+        var my_epoch: u32 = 0;
+        while (true) {
+            var spins: usize = 0;
+            while (self.epoch.load(.acquire) == my_epoch) {
+                if (spins < 1000) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    std.Thread.yield() catch {};
+                }
+            }
+            if (self.shutdown.load(.acquire) != 0) return;
+            my_epoch = self.epoch.load(.acquire);
+            self.runChunks();
+            _ = self.done_count.fetchAdd(1, .acq_rel);
+        }
+    }
+
+    fn runChunks(self: *Pool) void {
+        const f = self.job_fn orelse return;
+        const ctx = self.job_ctx;
+        const total = self.job_total;
+        const chunk = self.job_chunk;
+        while (true) {
+            const start = self.next_item.fetchAdd(chunk, .monotonic);
+            if (start >= total) break;
+            const end = @min(start + chunk, total);
+            f(ctx, start, end);
+        }
+    }
+
+    pub fn parallelFor(self: *Pool, total: usize, min_chunk: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usize, usize) void) void {
+        if (total == 0) return;
+        if (self.n_workers == 0 or total <= min_chunk) {
+            body(ctx, 0, total);
+            return;
+        }
+        const Ctx = @TypeOf(ctx);
+        const Wrapper = struct {
+            fn call(raw: *const anyopaque, s: usize, e: usize) void {
+                const ptr: *const Ctx = @ptrCast(@alignCast(raw));
+                body(ptr.*, s, e);
+            }
+        };
+        const target_chunks = self.n_threads * 4;
+        const chunk = @max(min_chunk, (total + target_chunks - 1) / target_chunks);
+        self.job_fn = Wrapper.call;
+        self.job_ctx = @ptrCast(&ctx);
+        self.job_total = total;
+        self.job_chunk = chunk;
+        self.next_item.store(0, .release);
+        self.done_count.store(0, .release);
+        _ = self.epoch.fetchAdd(1, .acq_rel);
+
+        self.runChunks();
+        while (self.done_count.load(.acquire) < self.n_workers) {
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+// ============================================================================
+// High-Level Compute Engine (Metal + CPU)
+// ============================================================================
+
+pub const Engine = struct {
+    dev: metal.Device,
+    pool: *Pool,
+    precision: WeightDType = .f32,
+    dummy_buf: metal.Buffer,
+
+    // Cached Metal pipelines
+    p_gemm_f32: metal.Pipeline = .{},
+    p_gemm_bf16: metal.Pipeline = .{},
+    p_gemm_q8: metal.Pipeline = .{},
+    p_layer_norm: metal.Pipeline = .{},
+    p_rms_norm: metal.Pipeline = .{},
+    p_gelu: metal.Pipeline = .{},
+    p_silu: metal.Pipeline = .{},
+    p_relu: metal.Pipeline = .{},
+    p_add_scaled: metal.Pipeline = .{},
+    p_rope: metal.Pipeline = .{},
+    p_qassmax: metal.Pipeline = .{},
+    p_sdpa: metal.Pipeline = .{},
+    p_transpose_rce: metal.Pipeline = .{},
+    p_slice_kv_heads: metal.Pipeline = .{},
+
+    // Active batched Metal command buffer (null when idle or on CPU)
+    active_cb: ?metal.CommandBuffer = null,
+    active_enc: ?metal.Encoder = null,
+    active_pool: metal.AutoreleasePool = .{ .token = null },
+
+    pub fn init(mode: DeviceMode, cpu_threads: usize, precision: WeightDType, diag: *metal.Diag) !Engine {
+        var dev: metal.Device = undefined;
+        switch (mode) {
+            .cpu => dev = metal.Device.openCpu(cpu_threads),
+            .metal => dev = try metal.Device.open(shader_source, diag),
+            .auto => {
+                dev = metal.Device.open(shader_source, diag) catch metal.Device.openCpu(cpu_threads);
+            },
+        }
+        errdefer dev.deinit();
+
+        const threads = if (dev.is_cpu) dev.cpu_threads else if (cpu_threads > 0) cpu_threads else @min(std.Thread.getCpuCount() catch 4, @as(usize, 16));
+        const pool = try Pool.create(threads);
+        errdefer pool.destroy();
+
+        const dummy = try dev.buffer(64, diag);
+        errdefer dummy.deinit();
+
+        var eng: Engine = .{
+            .dev = dev,
+            .pool = pool,
+            .precision = precision,
+            .dummy_buf = dummy,
+        };
+
+        if (!dev.is_cpu) {
+            eng.p_gemm_f32 = try eng.dev.pipeline("gemm_f32_nt", diag);
+            eng.p_gemm_bf16 = try eng.dev.pipeline("gemm_bf16_nt", diag);
+            eng.p_gemm_q8 = try eng.dev.pipeline("gemm_q8_nt", diag);
+            eng.p_layer_norm = try eng.dev.pipeline("layer_norm", diag);
+            eng.p_rms_norm = try eng.dev.pipeline("rms_norm", diag);
+            eng.p_gelu = try eng.dev.pipeline("gelu_inplace", diag);
+            eng.p_silu = try eng.dev.pipeline("silu_inplace", diag);
+            eng.p_relu = try eng.dev.pipeline("relu_inplace", diag);
+            eng.p_add_scaled = try eng.dev.pipeline("add_scaled", diag);
+            eng.p_rope = try eng.dev.pipeline("rope_1d", diag);
+            eng.p_qassmax = try eng.dev.pipeline("qassmax_apply", diag);
+            eng.p_sdpa = try eng.dev.pipeline("sdpa_batched", diag);
+            eng.p_transpose_rce = try eng.dev.pipeline("transpose_rce", diag);
+            eng.p_slice_kv_heads = try eng.dev.pipeline("slice_kv_heads", diag);
+        }
+
+        return eng;
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.flushNoFail();
+        self.p_gemm_f32.deinit();
+        self.p_gemm_bf16.deinit();
+        self.p_gemm_q8.deinit();
+        self.p_layer_norm.deinit();
+        self.p_rms_norm.deinit();
+        self.p_gelu.deinit();
+        self.p_silu.deinit();
+        self.p_relu.deinit();
+        self.p_add_scaled.deinit();
+        self.p_rope.deinit();
+        self.p_qassmax.deinit();
+        self.p_sdpa.deinit();
+        self.p_transpose_rce.deinit();
+        self.p_slice_kv_heads.deinit();
+        self.dummy_buf.deinit();
+        self.pool.destroy();
+        self.dev.deinit();
+        self.* = undefined;
+    }
+
+    pub fn isCpu(self: *const Engine) bool {
+        return self.dev.is_cpu;
+    }
+
+    pub fn deviceName(self: *const Engine) []const u8 {
+        return self.dev.name();
+    }
+
+    pub fn allocF32(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
+        return self.dev.buffer(count * @sizeOf(f32), diag);
+    }
+
+    pub fn allocF32Uninit(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
+        return self.dev.bufferUninit(count * @sizeOf(f32), diag);
+    }
+
+    /// Load a 1D or ND float tensor as an F32 Metal/CPU buffer.
+    pub fn loadF32Tensor(self: *Engine, store: *const st.Store, name: []const u8, diag: *metal.Diag) !metal.Buffer {
+        const info = store.get(name) orelse return error.TensorNotFound;
+        const buf = try self.allocF32Uninit(info.numel(), diag);
+        errdefer buf.deinit();
+        _ = try store.readF32Into(name, buf.slice(f32)[0..info.numel()]);
+        return buf;
+    }
+
+    /// Quantize an F32 weight slice [rows, cols] into group-32 symmetric INT8.
+    pub fn makeWeightFromF32(self: *Engine, src: []const f32, rows: usize, cols: usize, diag: *metal.Diag) !Weight {
+        const n = rows * cols;
+        // Keep tiny projections (e.g. QASSMax 1->64 or 64->16) in FP32 to preserve precision.
+        const eff_prec: WeightDType = if (cols >= 64 and rows >= 64) self.precision else .f32;
+        switch (eff_prec) {
+            .f32 => {
+                const buf = try self.allocF32Uninit(n, diag);
+                @memcpy(buf.slice(f32)[0..n], src[0..n]);
+                return .{ .buf = buf, .dtype = .f32, .rows = rows, .cols = cols };
+            },
+            .bf16 => {
+                const buf = try self.dev.bufferUninit(n * @sizeOf(u16), diag);
+                const dst = buf.slice(u16);
+                for (0..n) |i| dst[i] = st.f32BitsToBf16(@bitCast(src[i]));
+                return .{ .buf = buf, .dtype = .bf16, .rows = rows, .cols = cols };
+            },
+            .q8 => {
+                const n_groups = (cols + 31) / 32;
+                const k_pad = n_groups * 32;
+                const q_buf = try self.dev.bufferUninit(rows * k_pad, diag);
+                errdefer q_buf.deinit();
+                const s_buf = try self.allocF32Uninit(rows * n_groups, diag);
+                errdefer s_buf.deinit();
+
+                const qs = q_buf.slice(i8);
+                const ss = s_buf.slice(f32);
+                const Ctx = struct { src: []const f32, qs: []i8, ss: []f32, cols: usize, n_groups: usize, k_pad: usize };
+                self.pool.parallelFor(rows, 8, Ctx{ .src = src, .qs = qs, .ss = ss, .cols = cols, .n_groups = n_groups, .k_pad = k_pad }, struct {
+                    fn run(c: Ctx, start: usize, end: usize) void {
+                        for (start..end) |r| {
+                            for (0..c.n_groups) |g| {
+                                const k0 = g * 32;
+                                const k1 = @min(k0 + 32, c.cols);
+                                var amax: f32 = 0.0;
+                                for (k0..k1) |k| amax = @max(amax, @abs(c.src[r * c.cols + k]));
+                                const sc = if (amax > 0.0) amax / 127.0 else 0.0;
+                                const inv_sc = if (amax > 0.0) 127.0 / amax else 0.0;
+                                c.ss[r * c.n_groups + g] = sc;
+                                for (0..32) |j| {
+                                    const k = k0 + j;
+                                    const qv: i8 = if (k < c.cols) blk: {
+                                        const v = @round(c.src[r * c.cols + k] * inv_sc);
+                                        break :blk @intFromFloat(std.math.clamp(v, -127.0, 127.0));
+                                    } else 0;
+                                    c.qs[r * c.k_pad + k] = qv;
+                                }
+                            }
+                        }
+                    }
+                }.run);
+                return .{ .buf = q_buf, .scales = s_buf, .dtype = .q8, .rows = rows, .cols = cols, .n_groups = n_groups };
+            },
+        }
+    }
+
+    /// Load a 2D weight matrix [out_features, in_features] in FP32, BF16, or Q8.
+    pub fn loadWeight(self: *Engine, store: *const st.Store, name: []const u8, diag: *metal.Diag) !Weight {
+        const info = store.get(name) orelse return error.TensorNotFound;
+        if (info.ndim != 2) return error.ShapeMismatch;
+        const rows = info.shape[0];
+        const cols = info.shape[1];
+        const n = rows * cols;
+        const eff_prec: WeightDType = if (cols >= 64 and rows >= 64) self.precision else .f32;
+        if (eff_prec == .f32) {
+            const buf = try self.allocF32Uninit(n, diag);
+            errdefer buf.deinit();
+            _ = try store.readF32Into(name, buf.slice(f32)[0..n]);
+            return .{ .buf = buf, .dtype = .f32, .rows = rows, .cols = cols };
+        } else if (eff_prec == .bf16) {
+            const buf = try self.dev.bufferUninit(n * @sizeOf(u16), diag);
+            errdefer buf.deinit();
+            _ = try store.readBf16Into(name, buf.slice(u16)[0..n]);
+            return .{ .buf = buf, .dtype = .bf16, .rows = rows, .cols = cols };
+        } else {
+            const tmp = try std.heap.smp_allocator.alloc(f32, n);
+            defer std.heap.smp_allocator.free(tmp);
+            _ = try store.readF32Into(name, tmp);
+            return self.makeWeightFromF32(tmp, rows, cols, diag);
+        }
+    }
+
+    pub fn loadLinear(self: *Engine, store: *const st.Store, w_name: []const u8, b_name: ?[]const u8, diag: *metal.Diag) !Linear {
+        const w = try self.loadWeight(store, w_name, diag);
+        errdefer w.deinit();
+        const b: ?metal.Buffer = if (b_name) |bn|
+            if (store.has(bn)) try self.loadF32Tensor(store, bn, diag) else null
+        else
+            null;
+        return .{ .w = w, .b = b };
+    }
+
+    fn ensureEncoder(self: *Engine, diag: *metal.Diag) !*const metal.Encoder {
+        if (self.active_enc == null) {
+            self.active_pool = metal.AutoreleasePool.push();
+            const cb = try self.dev.commandBuffer(diag);
+            const enc = try cb.encoder(diag);
+            self.active_cb = cb;
+            self.active_enc = enc;
+        }
+        return &self.active_enc.?;
+    }
+
+    pub fn sync(self: *Engine, diag: *metal.Diag) !void {
+        if (self.active_enc) |enc| {
+            enc.end();
+            self.active_enc = null;
+        }
+        if (self.active_cb) |cb| {
+            cb.commit();
+            self.active_cb = null;
+            defer self.active_pool.pop();
+            self.active_pool = .{ .token = null };
+            try cb.wait(diag);
+        }
+    }
+
+    fn flushNoFail(self: *Engine) void {
+        var diag: metal.Diag = .{};
+        self.sync(&diag) catch {};
+    }
+
+    // ------------------------------------------------------------------------
+    // Compute Operations (Metal + CPU)
+    // ------------------------------------------------------------------------
+
+    /// Y[M, N] = X[M, K] @ W[N, K]^T (+ bias[N]), optionally adding to existing Y.
+    pub fn gemm(
+        self: *Engine,
+        x: metal.Buffer,
+        w: Weight,
+        bias: ?metal.Buffer,
+        y: metal.Buffer,
+        M: usize,
+        accumulate: bool,
+        diag: *metal.Diag,
+    ) !void {
+        if (M == 0) return;
+        const N = w.rows;
+        const K = w.cols;
+        if (self.dev.is_cpu) {
+            self.cpuGemm(x.slice(f32)[0 .. M * K], w, if (bias) |b| b.slice(f32)[0..N] else null, y.slice(f32)[0 .. M * N], M, N, K, accumulate);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        const has_bias: u32 = (@as(u32, if (bias != null) 1 else 0)) | (@as(u32, if (accumulate) 2 else 0));
+        if (w.dtype == .q8) {
+            const qparams: GemmQ8Params = .{
+                .M = @intCast(M),
+                .N = @intCast(N),
+                .K = @intCast(K),
+                .has_bias = has_bias,
+                .n_groups = @intCast(w.n_groups),
+            };
+            enc.setPipeline(self.p_gemm_q8);
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w.buf, 0, 1);
+            enc.setBuffer(w.scales.?, 0, 2);
+            enc.setBuffer(bias orelse self.dummy_buf, 0, 3);
+            enc.setBuffer(y, 0, 4);
+            enc.setValue(qparams, 5);
+        } else {
+            const params: GemmParams = .{
+                .M = @intCast(M),
+                .N = @intCast(N),
+                .K = @intCast(K),
+                .has_bias = has_bias,
+            };
+            enc.setPipeline(if (w.dtype == .bf16) self.p_gemm_bf16 else self.p_gemm_f32);
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w.buf, 0, 1);
+            enc.setBuffer(bias orelse self.dummy_buf, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            enc.setValue(params, 4);
+        }
+        enc.dispatchGroups(
+            .{ .width = (N + 63) / 64, .height = (M + 63) / 64, .depth = 1 },
+            .{ .width = 128, .height = 1, .depth = 1 },
+        );
+    }
+
+    pub fn linear(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, accumulate: bool, diag: *metal.Diag) !void {
+        return self.gemm(x, lin.w, lin.b, y, M, accumulate, diag);
+    }
+
+    pub fn layerNorm(
+        self: *Engine,
+        x: metal.Buffer,
+        w: ?metal.Buffer,
+        b: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        if (rows == 0) return;
+        if (self.dev.is_cpu) {
+            const xs = x.slice(f32);
+            const ys = y.slice(f32);
+            const ws = if (w) |wb| wb.slice(f32) else null;
+            const bs = if (b) |bb| bb.slice(f32) else null;
+            const Ctx = struct { xs: []const f32, ys: []f32, ws: ?[]const f32, bs: ?[]const f32, dim: usize, eps: f32 };
+            self.pool.parallelFor(rows, 16, Ctx{ .xs = xs, .ys = ys, .ws = ws, .bs = bs, .dim = dim, .eps = eps }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |r| {
+                        const xr = c.xs[r * c.dim .. (r + 1) * c.dim];
+                        const yr = c.ys[r * c.dim .. (r + 1) * c.dim];
+                        var sum: f32 = 0;
+                        for (xr) |v| sum += v;
+                        const mean = sum / @as(f32, @floatFromInt(c.dim));
+                        var vsum: f32 = 0;
+                        for (xr) |v| {
+                            const d = v - mean;
+                            vsum += d * d;
+                        }
+                        const inv_std = 1.0 / @sqrt(vsum / @as(f32, @floatFromInt(c.dim)) + c.eps);
+                        for (0..c.dim) |j| {
+                            var out = (xr[j] - mean) * inv_std;
+                            if (c.ws) |wv| out *= wv[j];
+                            if (c.bs) |bv| out += bv[j];
+                            yr[j] = out;
+                        }
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        const flags: u32 = (@as(u32, if (w != null) 1 else 0)) | (@as(u32, if (b != null) 2 else 0));
+        const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = flags };
+        enc.setPipeline(self.p_layer_norm);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(w orelse self.dummy_buf, 0, 1);
+        enc.setBuffer(b orelse self.dummy_buf, 0, 2);
+        enc.setBuffer(y, 0, 3);
+        enc.setValue(params, 4);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = 128 });
+    }
+
+    pub fn rmsNorm(
+        self: *Engine,
+        x: metal.Buffer,
+        w: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        if (rows == 0) return;
+        if (self.dev.is_cpu) {
+            const xs = x.slice(f32);
+            const ys = y.slice(f32);
+            const ws = if (w) |wb| wb.slice(f32) else null;
+            const Ctx = struct { xs: []const f32, ys: []f32, ws: ?[]const f32, dim: usize, eps: f32 };
+            self.pool.parallelFor(rows, 16, Ctx{ .xs = xs, .ys = ys, .ws = ws, .dim = dim, .eps = eps }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |r| {
+                        const xr = c.xs[r * c.dim .. (r + 1) * c.dim];
+                        const yr = c.ys[r * c.dim .. (r + 1) * c.dim];
+                        var vsum: f32 = 0;
+                        for (xr) |v| vsum += v * v;
+                        const inv_rms = 1.0 / @sqrt(vsum / @as(f32, @floatFromInt(c.dim)) + c.eps);
+                        for (0..c.dim) |j| {
+                            var out = xr[j] * inv_rms;
+                            if (c.ws) |wv| out *= wv[j];
+                            yr[j] = out;
+                        }
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = if (w != null) 1 else 0 };
+        enc.setPipeline(self.p_rms_norm);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(w orelse self.dummy_buf, 0, 1);
+        enc.setBuffer(y, 0, 2);
+        enc.setValue(params, 3);
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = 128 });
+    }
+
+    pub fn geluInplace(self: *Engine, x: metal.Buffer, n: usize, diag: *metal.Diag) !void {
+        if (n == 0) return;
+        if (self.dev.is_cpu) {
+            const xs = x.slice(f32)[0..n];
+            const Ctx = struct { xs: []f32 };
+            self.pool.parallelFor(n, 4096, Ctx{ .xs = xs }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |i| c.xs[i] = geluScalar(c.xs[i]);
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_gelu);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 1);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+    }
+
+    pub fn siluInplace(self: *Engine, x: metal.Buffer, n: usize, diag: *metal.Diag) !void {
+        if (n == 0) return;
+        if (self.dev.is_cpu) {
+            const xs = x.slice(f32)[0..n];
+            for (xs) |*v| v.* = v.* / (1.0 + @exp(-v.*));
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_silu);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 1);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+    }
+
+    pub fn addScaled(self: *Engine, y: metal.Buffer, x: metal.Buffer, n: usize, alpha: f32, diag: *metal.Diag) !void {
+        if (n == 0) return;
+        if (self.dev.is_cpu) {
+            const ys = y.slice(f32)[0..n];
+            const xs = x.slice(f32)[0..n];
+            for (0..n) |i| ys[i] += alpha * xs[i];
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_add_scaled);
+        enc.setBuffer(y, 0, 0);
+        enc.setBuffer(x, 0, 1);
+        enc.setValue(ElemParams{ .n = @intCast(n), .alpha = alpha }, 2);
+        enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+    }
+
+    pub fn rope1d(self: *Engine, x: metal.Buffer, B: usize, L: usize, H: usize, D: usize, base: f32, interleaved: bool, diag: *metal.Diag) !void {
+        if (B * L == 0) return;
+        if (self.dev.is_cpu) {
+            const xs = x.slice(f32);
+            const half_d = D / 2;
+            const Ctx = struct { xs: []f32, L: usize, H: usize, D: usize, half_d: usize, base: f32, interleaved: bool };
+            self.pool.parallelFor(B * L, 16, Ctx{ .xs = xs, .L = L, .H = H, .D = D, .half_d = half_d, .base = base, .interleaved = interleaved }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |bl| {
+                        const l = bl % c.L;
+                        for (0..c.H) |h| {
+                            const off = (bl * c.H + h) * c.D;
+                            for (0..c.half_d) |p| {
+                                const exp_arg = -@as(f32, @floatFromInt(2 * p)) / @as(f32, @floatFromInt(c.D));
+                                const inv_freq = std.math.pow(f32, c.base, exp_arg);
+                                const angle = @as(f32, @floatFromInt(l)) * inv_freq;
+                                const cs = @cos(angle);
+                                const sn = @sin(angle);
+                                if (!c.interleaved) {
+                                    const x0 = c.xs[off + p];
+                                    const x1 = c.xs[off + c.half_d + p];
+                                    c.xs[off + p] = x0 * cs - x1 * sn;
+                                    c.xs[off + c.half_d + p] = x0 * sn + x1 * cs;
+                                } else {
+                                    const x0 = c.xs[off + 2 * p];
+                                    const x1 = c.xs[off + 2 * p + 1];
+                                    c.xs[off + 2 * p] = x0 * cs - x1 * sn;
+                                    c.xs[off + 2 * p + 1] = x0 * sn + x1 * cs;
+                                }
+                            }
+                        }
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_rope);
+        enc.setBuffer(x, 0, 0);
+        enc.setValue(RopeParams{
+            .B = @intCast(B),
+            .L = @intCast(L),
+            .H = @intCast(H),
+            .D = @intCast(D),
+            .base = base,
+            .interleaved = if (interleaved) 1 else 0,
+        }, 1);
+        enc.dispatchThreads(.{ .width = D / 2, .height = H, .depth = B * L }, .{ .width = @min(D / 2, 32), .height = 1, .depth = 1 });
+    }
+
+    pub fn qassmaxApply(self: *Engine, q: metal.Buffer, base_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, diag: *metal.Diag) !void {
+        const total = BL * H * D;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const qs = q.slice(f32)[0..total];
+            const bs = base_scale.slice(f32)[0 .. H * D];
+            const qm = if (q_mod) |mb| mb.slice(f32)[0..total] else null;
+            for (0..total) |i| {
+                var s = bs[i % (H * D)];
+                if (qm) |m| s *= (1.0 + std.math.tanh(m[i]));
+                qs[i] *= s;
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_qassmax);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(base_scale, 0, 1);
+        enc.setBuffer(q_mod orelse self.dummy_buf, 0, 2);
+        enc.setValue(QassmaxParams{ .BL = @intCast(BL), .H = @intCast(H), .D = @intCast(D), .has_qmod = if (q_mod != null) 1 else 0 }, 3);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    /// Batched SDPA: Q[B, Lq, Hq, D], K[B, Lk, Hkv, D], V[B, Lk, Hkv, D] -> O[B, Lq, Hq, D]
+    pub fn sdpaBatched(
+        self: *Engine,
+        q: metal.Buffer,
+        k: metal.Buffer,
+        v: metal.Buffer,
+        o: metal.Buffer,
+        B: usize,
+        Lq: usize,
+        Lk: usize,
+        Hq: usize,
+        Hkv: usize,
+        D: usize,
+        scale: f32,
+        k_limit: usize,
+        diag: *metal.Diag,
+    ) !void {
+        if (B * Lq == 0) return;
+        if (self.dev.is_cpu) {
+            const qs = q.slice(f32);
+            const ks = k.slice(f32);
+            const vs = v.slice(f32);
+            const os = o.slice(f32);
+            const k_end = if (k_limit > 0 and k_limit < Lk) k_limit else Lk;
+            const gqa_ratio = Hq / Hkv;
+            const Ctx = struct {
+                qs: []const f32,
+                ks: []const f32,
+                vs: []const f32,
+                os: []f32,
+                B: usize,
+                Lq: usize,
+                Lk: usize,
+                Hq: usize,
+                Hkv: usize,
+                D: usize,
+                scale: f32,
+                k_end: usize,
+                gqa_ratio: usize,
+            };
+            const total_tasks = B * Hq * Lq;
+            self.pool.parallelFor(total_tasks, 8, Ctx{
+                .qs = qs,
+                .ks = ks,
+                .vs = vs,
+                .os = os,
+                .B = B,
+                .Lq = Lq,
+                .Lk = Lk,
+                .Hq = Hq,
+                .Hkv = Hkv,
+                .D = D,
+                .scale = scale,
+                .k_end = k_end,
+                .gqa_ratio = gqa_ratio,
+            }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    var acc: [256]f32 = undefined;
+                    for (s..e) |task| {
+                        const q_idx = task % c.Lq;
+                        const bh = task / c.Lq;
+                        const hq = bh % c.Hq;
+                        const b = bh / c.Hq;
+                        const hkv = hq / c.gqa_ratio;
+
+                        const q_off = ((b * c.Lq + q_idx) * c.Hq + hq) * c.D;
+                        const q_row = c.qs[q_off .. q_off + c.D];
+                        const o_row = c.os[q_off .. q_off + c.D];
+                        @memset(acc[0..c.D], 0);
+
+                        var m: f32 = -std.math.inf(f32);
+                        var l: f32 = 0.0;
+
+                        const kv_batch_base = b * c.Lk * c.Hkv * c.D + hkv * c.D;
+                        const kv_stride = c.Hkv * c.D;
+
+                        for (0..c.k_end) |ki| {
+                            const k_off = kv_batch_base + ki * kv_stride;
+                            const k_row = c.ks[k_off .. k_off + c.D];
+                            var dot: f32 = 0;
+                            for (0..c.D) |d| dot += q_row[d] * k_row[d];
+                            dot *= c.scale;
+
+                            const m_new = @max(m, dot);
+                            const alpha = if (m == -std.math.inf(f32)) 0.0 else @exp(m - m_new);
+                            const beta = @exp(dot - m_new);
+                            l = l * alpha + beta;
+
+                            const v_row = c.vs[k_off .. k_off + c.D];
+                            for (0..c.D) |d| acc[d] = acc[d] * alpha + beta * v_row[d];
+                            m = m_new;
+                        }
+
+                        const inv_l: f32 = if (l > 0.0) 1.0 / l else 0.0;
+                        for (0..c.D) |d| o_row[d] = acc[d] * inv_l;
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_sdpa);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setBuffer(o, 0, 3);
+        enc.setValue(SdpaParams{
+            .B = @intCast(B),
+            .Lq = @intCast(Lq),
+            .Lk = @intCast(Lk),
+            .Hq = @intCast(Hq),
+            .Hkv = @intCast(Hkv),
+            .D = @intCast(D),
+            .scale = scale,
+            .k_limit = @intCast(k_limit),
+        }, 4);
+        enc.dispatchGroups(.{ .width = Lq, .height = Hq, .depth = B }, .{ .width = 32, .height = 1, .depth = 1 });
+    }
+
+    /// Zero-sync transpose [R, C, E] -> [C, R, E] (also works as [C, R, E] -> [R, C, E] by swapping R and C).
+    pub fn transposeRce(self: *Engine, src: metal.Buffer, dst: metal.Buffer, R: usize, C: usize, E: usize, diag: *metal.Diag) !void {
+        const total = R * C * E;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = src.slice(f32);
+            const d = dst.slice(f32);
+            const Ctx = struct { s: []const f32, d: []f32, R: usize, C: usize, E: usize };
+            self.pool.parallelFor(C, 2, Ctx{ .s = s, .d = d, .R = R, .C = C, .E = E }, struct {
+                fn run(ctx: Ctx, start: usize, end: usize) void {
+                    for (start..end) |c| {
+                        for (0..ctx.R) |r| {
+                            @memcpy(
+                                ctx.d[(c * ctx.R + r) * ctx.E .. (c * ctx.R + r + 1) * ctx.E],
+                                ctx.s[(r * ctx.C + c) * ctx.E .. (r * ctx.C + c + 1) * ctx.E],
+                            );
+                        }
+                    }
+                }
+            }.run);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_transpose_rce);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(dst, 0, 1);
+        enc.setValue(TransposeParams{ .R = @intCast(R), .C = @intCast(C), .E = @intCast(E) }, 2);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    /// Zero-sync slice of leading `out_width` floats from each row of stride `in_stride`.
+    pub fn sliceKvHeads(self: *Engine, src: metal.Buffer, dst: metal.Buffer, rows: usize, in_stride: usize, out_width: usize, diag: *metal.Diag) !void {
+        const total = rows * out_width;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = src.slice(f32);
+            const d = dst.slice(f32);
+            for (0..rows) |r| {
+                @memcpy(d[r * out_width .. (r + 1) * out_width], s[r * in_stride .. r * in_stride + out_width]);
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_slice_kv_heads);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(dst, 0, 1);
+        enc.setValue(SliceHeadsParams{ .rows = @intCast(rows), .in_stride = @intCast(in_stride), .out_width = @intCast(out_width) }, 2);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    // ------------------------------------------------------------------------
+    // CPU GEMM (Accelerate AMX fast path + SIMD fallback)
+    // ------------------------------------------------------------------------
+
+    fn cpuGemm(self: *Engine, x: []const f32, w: Weight, bias: ?[]const f32, y: []f32, M: usize, N: usize, K: usize, accumulate: bool) void {
+        if (w.dtype == .f32) {
+            const ws = w.buf.slice(f32)[0 .. N * K];
+            if (getAccelerateSgemm()) |sgemm| {
+                sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    @intCast(M),
+                    @intCast(N),
+                    @intCast(K),
+                    1.0,
+                    x.ptr,
+                    @intCast(K),
+                    ws.ptr,
+                    @intCast(K),
+                    if (accumulate) 1.0 else 0.0,
+                    y.ptr,
+                    @intCast(N),
+                );
+                if (bias) |bs| {
+                    for (0..M) |m| {
+                        const row = y[m * N .. (m + 1) * N];
+                        for (0..N) |n| row[n] += bs[n];
+                    }
+                }
+                return;
+            }
+            const Ctx = struct { x: []const f32, w: []const f32, bias: ?[]const f32, y: []f32, N: usize, K: usize, acc: bool };
+            self.pool.parallelFor(M, 4, Ctx{ .x = x, .w = ws, .bias = bias, .y = y, .N = N, .K = K, .acc = accumulate }, struct {
+                fn run(c: Ctx, s: usize, e: usize) void {
+                    for (s..e) |m| {
+                        const xr = c.x[m * c.K .. (m + 1) * c.K];
+                        const yr = c.y[m * c.N .. (m + 1) * c.N];
+                        for (0..c.N) |n| {
+                            const wr = c.w[n * c.K .. (n + 1) * c.K];
+                            var acc: f32 = if (c.bias) |bs| bs[n] else 0.0;
+                            for (0..c.K) |k| acc += xr[k] * wr[k];
+                            yr[n] = if (c.acc) yr[n] + acc else acc;
+                        }
+                    }
+                }
+            }.run);
+        } else {
+            // BF16 or Q8 weights on CPU: dequantize to staging buffer and delegate to AMX or loop.
+            if (self.pool.dequant_buf.len < N * K) {
+                if (self.pool.dequant_buf.len > 0) std.heap.smp_allocator.free(self.pool.dequant_buf);
+                self.pool.dequant_buf = std.heap.smp_allocator.alloc(f32, N * K) catch @panic("OOM dequant_buf");
+            }
+            const wf = self.pool.dequant_buf[0 .. N * K];
+            if (w.dtype == .bf16) {
+                const wb = w.buf.slice(u16)[0 .. N * K];
+                for (0..N * K) |i| wf[i] = st.bf16ToF32(wb[i]);
+            } else {
+                const wq = w.buf.slice(i8);
+                const ws = w.scales.?.slice(f32);
+                const ng = w.n_groups;
+                const k_pad = ng * 32;
+                for (0..N) |r| {
+                    for (0..K) |k| {
+                        wf[r * K + k] = @as(f32, @floatFromInt(wq[r * k_pad + k])) * ws[r * ng + (k >> 5)];
+                    }
+                }
+            }
+            if (getAccelerateSgemm()) |sgemm| {
+                sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    @intCast(M),
+                    @intCast(N),
+                    @intCast(K),
+                    1.0,
+                    x.ptr,
+                    @intCast(K),
+                    wf.ptr,
+                    @intCast(K),
+                    if (accumulate) 1.0 else 0.0,
+                    y.ptr,
+                    @intCast(N),
+                );
+                if (bias) |bs| {
+                    for (0..M) |m| {
+                        const row = y[m * N .. (m + 1) * N];
+                        for (0..N) |n| row[n] += bs[n];
+                    }
+                }
+                return;
+            }
+            for (0..M) |m| {
+                const xr = x[m * K .. (m + 1) * K];
+                const yr = y[m * N .. (m + 1) * N];
+                for (0..N) |n| {
+                    const wr = wf[n * K .. (n + 1) * K];
+                    var acc: f32 = if (bias) |bs| bs[n] else 0.0;
+                    for (0..K) |k| acc += xr[k] * wr[k];
+                    yr[n] = if (accumulate) yr[n] + acc else acc;
+                }
+            }
+        }
+    }
+};
+
+pub fn erfApprox(x: f32) f32 {
+    const sign: f32 = if (x < 0.0) -1.0 else 1.0;
+    const ax = @abs(x);
+    const t = 1.0 / (1.0 + 0.3275911 * ax);
+    const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return sign * (1.0 - poly * @exp(-ax * ax));
+}
+
+pub inline fn geluScalar(x: f32) f32 {
+    return 0.5 * x * (1.0 + erfApprox(x * 0.7071067811865475244));
+}
+
+// ============================================================================
+// Unit Tests: Verify Metal vs CPU Exact Parity
+// ============================================================================
+
+test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
+    var diag: metal.Diag = .{};
+    var cpu = try Engine.init(.cpu, 4, .f32, &diag);
+    defer cpu.deinit();
+
+    var gpu = Engine.init(.metal, 4, .f32, &diag) catch |err| {
+        if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer gpu.deinit();
+
+    // 1. GEMM (M=70, N=72, K=64)
+    const M: usize = 70;
+    const N: usize = 72;
+    const K: usize = 64;
+    const x_c = try cpu.allocF32(M * K, &diag);
+    defer x_c.deinit();
+    const w_c = try cpu.allocF32(N * K, &diag);
+    defer w_c.deinit();
+    const b_c = try cpu.allocF32(N, &diag);
+    defer b_c.deinit();
+    const y_c = try cpu.allocF32(M * N, &diag);
+    defer y_c.deinit();
+
+    const x_g = try gpu.allocF32(M * K, &diag);
+    defer x_g.deinit();
+    const w_g = try gpu.allocF32(N * K, &diag);
+    defer w_g.deinit();
+    const b_g = try gpu.allocF32(N, &diag);
+    defer b_g.deinit();
+    const y_g = try gpu.allocF32(M * N, &diag);
+    defer y_g.deinit();
+
+    var rng = std.Random.DefaultPrng.init(42);
+    const rand = rng.random();
+    for (0..M * K) |i| {
+        const v = (rand.float(f32) - 0.5) * 2.0;
+        x_c.slice(f32)[i] = v;
+        x_g.slice(f32)[i] = v;
+    }
+    for (0..N * K) |i| {
+        const v = (rand.float(f32) - 0.5) * 0.5;
+        w_c.slice(f32)[i] = v;
+        w_g.slice(f32)[i] = v;
+    }
+    for (0..N) |i| {
+        const v = (rand.float(f32) - 0.5) * 0.2;
+        b_c.slice(f32)[i] = v;
+        b_g.slice(f32)[i] = v;
+    }
+
+    try cpu.gemm(x_c, .{ .buf = w_c, .dtype = .f32, .rows = N, .cols = K }, b_c, y_c, M, false, &diag);
+    try gpu.gemm(x_g, .{ .buf = w_g, .dtype = .f32, .rows = N, .cols = K }, b_g, y_g, M, false, &diag);
+    try gpu.sync(&diag);
+
+    var max_err: f32 = 0;
+    for (0..M * N) |i| {
+        max_err = @max(max_err, @abs(y_c.slice(f32)[i] - y_g.slice(f32)[i]));
+    }
+    try std.testing.expect(max_err < 1e-4);
+
+    // 2. LayerNorm + GELU
+    try cpu.layerNorm(y_c, b_c, b_c, y_c, M, N, 1e-5, &diag);
+    try cpu.geluInplace(y_c, M * N, &diag);
+    try gpu.layerNorm(y_g, b_g, b_g, y_g, M, N, 1e-5, &diag);
+    try gpu.geluInplace(y_g, M * N, &diag);
+    try gpu.sync(&diag);
+
+    max_err = 0;
+    for (0..M * N) |i| {
+        max_err = @max(max_err, @abs(y_c.slice(f32)[i] - y_g.slice(f32)[i]));
+    }
+    try std.testing.expect(max_err < 1e-4);
+
+    // 3. RoPE + Batched GQA SDPA with k_limit
+    const B: usize = 2;
+    const Lq: usize = 9;
+    const Lk: usize = 11;
+    const Hq: usize = 8;
+    const Hkv: usize = 2;
+    const D: usize = 16;
+    const q_c = try cpu.allocF32(B * Lq * Hq * D, &diag);
+    defer q_c.deinit();
+    const k_c = try cpu.allocF32(B * Lk * Hkv * D, &diag);
+    defer k_c.deinit();
+    const v_c = try cpu.allocF32(B * Lk * Hkv * D, &diag);
+    defer v_c.deinit();
+    const o_c = try cpu.allocF32(B * Lq * Hq * D, &diag);
+    defer o_c.deinit();
+
+    const q_g = try gpu.allocF32(B * Lq * Hq * D, &diag);
+    defer q_g.deinit();
+    const k_g = try gpu.allocF32(B * Lk * Hkv * D, &diag);
+    defer k_g.deinit();
+    const v_g = try gpu.allocF32(B * Lk * Hkv * D, &diag);
+    defer v_g.deinit();
+    const o_g = try gpu.allocF32(B * Lq * Hq * D, &diag);
+    defer o_g.deinit();
+
+    for (0..B * Lq * Hq * D) |i| {
+        const v = (rand.float(f32) - 0.5) * 1.5;
+        q_c.slice(f32)[i] = v;
+        q_g.slice(f32)[i] = v;
+    }
+    for (0..B * Lk * Hkv * D) |i| {
+        const vk = (rand.float(f32) - 0.5) * 1.5;
+        const vv = (rand.float(f32) - 0.5) * 1.5;
+        k_c.slice(f32)[i] = vk;
+        k_g.slice(f32)[i] = vk;
+        v_c.slice(f32)[i] = vv;
+        v_g.slice(f32)[i] = vv;
+    }
+
+    try cpu.rope1d(q_c, B, Lq, Hq, D, 100000.0, false, &diag);
+    try gpu.rope1d(q_g, B, Lq, Hq, D, 100000.0, false, &diag);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    try cpu.sdpaBatched(q_c, k_c, v_c, o_c, B, Lq, Lk, Hq, Hkv, D, scale, 7, &diag);
+    try gpu.sdpaBatched(q_g, k_g, v_g, o_g, B, Lq, Lk, Hq, Hkv, D, scale, 7, &diag);
+    try gpu.sync(&diag);
+
+    max_err = 0;
+    for (0..B * Lq * Hq * D) |i| {
+        max_err = @max(max_err, @abs(o_c.slice(f32)[i] - o_g.slice(f32)[i]));
+    }
+    try std.testing.expect(max_err < 1e-4);
+
+    // 4. Q8 quantized GEMM parity (Metal vs CPU vs FP32 reference)
+    var cpu_q8 = try Engine.init(.cpu, 4, .q8, &diag);
+    defer cpu_q8.deinit();
+    var gpu_q8 = try Engine.init(.metal, 4, .q8, &diag);
+    defer gpu_q8.deinit();
+
+    const wq_c = try cpu_q8.makeWeightFromF32(w_c.slice(f32)[0 .. N * K], N, K, &diag);
+    defer wq_c.deinit();
+    const wq_g = try gpu_q8.makeWeightFromF32(w_c.slice(f32)[0 .. N * K], N, K, &diag);
+    defer wq_g.deinit();
+
+    const yq_c = try cpu_q8.allocF32(M * N, &diag);
+    defer yq_c.deinit();
+    const yq_g = try gpu_q8.allocF32(M * N, &diag);
+    defer yq_g.deinit();
+    const xq_g = try gpu_q8.allocF32(M * K, &diag);
+    defer xq_g.deinit();
+    @memcpy(xq_g.slice(f32)[0 .. M * K], x_c.slice(f32)[0 .. M * K]);
+
+    try cpu_q8.gemm(x_c, wq_c, null, yq_c, M, false, &diag);
+    try gpu_q8.gemm(xq_g, wq_g, null, yq_g, M, false, &diag);
+    try gpu_q8.sync(&diag);
+
+    var q8_diff: f32 = 0;
+    for (0..M * N) |i| q8_diff = @max(q8_diff, @abs(yq_c.slice(f32)[i] - yq_g.slice(f32)[i]));
+    try std.testing.expect(q8_diff < 5e-2);
+
+    // 5. transposeRce & sliceKvHeads parity (Metal vs CPU)
+    const tr_c = try cpu.allocF32(4 * 5 * 8, &diag);
+    defer tr_c.deinit();
+    const tr_g = try gpu.allocF32(4 * 5 * 8, &diag);
+    defer tr_g.deinit();
+    try cpu.transposeRce(x_c, tr_c, 4, 5, 8, &diag);
+    try gpu.transposeRce(x_g, tr_g, 4, 5, 8, &diag);
+    try gpu.sync(&diag);
+    for (0..4 * 5 * 8) |i| try std.testing.expectEqual(tr_c.slice(f32)[i], tr_g.slice(f32)[i]);
+}

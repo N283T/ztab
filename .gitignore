@@ -1,0 +1,12 @@
+.zig-cache/
+zig-out/
+*.ckpt
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+.DS_Store
+__pycache__/
+*.pyc
+/tmp/
