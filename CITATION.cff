@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "ztab"
+abstract: "Pure-Zig tabular machine learning and foundation model inference engine supporting TabPFN, TabICL, NanoTabICL, LightGBM, Kumo, Causilo, and classical ML models."
+authors:
+  - family-names: "Nagae"
+    given-names: "Tsubasa"
+    orcid: "https://orcid.org/0009-0003-2202-8741"
+    affiliation: "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University"
+version: "0.2.0"
+date-released: "2026-12-24"
+license: MIT
+repository-code: "https://github.com/N283T/ztab"
+keywords:
+  - tabular-ml
+  - machine-learning
+  - foundation-models
+  - zig
