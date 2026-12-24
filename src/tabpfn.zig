@@ -629,18 +629,8 @@ pub const Model = struct {
             defer src_train.deinit();
 
             for (self.dist_layers) |layer| {
-                try eng.sync(diag);
-                {
-                    const iv = layer.ind_vectors.slice(f32)[0 .. num_inds * E];
-                    const idst = ind_buf.slice(f32);
-                    for (0..C) |c| @memcpy(idst[c * num_inds * E .. (c + 1) * num_inds * E], iv);
-
-                    const cs = col_emb.slice(f32);
-                    const ts = src_train.slice(f32);
-                    for (0..C) |c| {
-                        @memcpy(ts[c * n_train * E .. (c + 1) * n_train * E], cs[c * T * E .. (c * T + n_train) * E]);
-                    }
-                }
+                try eng.broadcastRows(layer.ind_vectors, ind_buf, C, num_inds, E, diag);
+                try eng.slice3dPrefix(col_emb, src_train, C, T, n_train, E, diag);
                 try runCrossAttnBlock(eng, layer.blk1, ind_buf, src_train, hidden_buf, C, num_inds, n_train, E, self.cfg.dist_num_heads, &d_sc, diag);
                 try runCrossAttnBlock(eng, layer.blk2, col_emb, hidden_buf, col_emb, C, T, num_inds, E, self.cfg.dist_num_heads, &d_sc, diag);
             }
@@ -681,14 +671,7 @@ pub const Model = struct {
             // Last block: Q = CLS [T, n_cls, E], KV = full agg_in [T, L_agg, E]
             const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
             defer cls_q.deinit();
-            try eng.sync(diag);
-            {
-                const as = agg_in.slice(f32);
-                const cq = cls_q.slice(f32);
-                for (0..T) |r| {
-                    @memcpy(cq[r * n_cls * E .. (r + 1) * n_cls * E], as[r * L_agg * E .. r * L_agg * E + n_cls * E]);
-                }
-            }
+            try eng.slice3dPrefix(agg_in, cls_q, T, L_agg, n_cls, E, diag);
             try runAggBlock(eng, self.agg_blocks[self.cfg.agg_num_blocks - 1], cls_q, agg_in, cls_q, T, n_cls, L_agg, E, self.cfg.agg_num_heads, self.cfg.agg_rope_base, &a_sc, diag);
             try eng.rmsNorm(cls_q, self.agg_out_ln, icl_x, T * n_cls, E, RMS_EPS, diag);
             try eng.sync(diag);
@@ -775,7 +758,6 @@ pub const Model = struct {
                 const ss_qo = try eng.allocF32Uninit(n_test * E_dec, diag);
                 defer ss_qo.deinit();
 
-                try eng.sync(diag);
                 ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
                 try eng.linear(ss_in, ss.base_fc1, ss_bh, 1, false, diag);
                 try eng.geluInplace(ss_bh, 64, diag);
@@ -1228,8 +1210,7 @@ fn runCrossAttnBlock(
 
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
-        try eng.sync(diag);
-        @memcpy(out.slice(f32)[0 .. nq * E], q_in.slice(f32)[0 .. nq * E]);
+        try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
 
@@ -1281,8 +1262,7 @@ fn runAggBlock(
 
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
-        try eng.sync(diag);
-        @memcpy(out.slice(f32)[0 .. nq * E], q_in.slice(f32)[0 .. nq * E]);
+        try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
 
@@ -1352,8 +1332,7 @@ fn runPreHeadMlp(eng: *compute.Engine, m: PreHeadMlp, x: metal.Buffer, out: meta
     const hid_buf = try eng.allocF32Uninit(rows * d_ff, diag);
     defer hid_buf.deinit();
 
-    try eng.sync(diag);
-    @memcpy(out.slice(f32)[0 .. rows * E], x.slice(f32)[0 .. rows * E]);
+    try eng.copyF32(x, out, rows * E, diag);
     try eng.rmsNorm(x, m.norm, norm_buf, rows, E, RMS_EPS, diag);
     try eng.linear(norm_buf, m.mlp0, hid_buf, rows, false, diag);
     try eng.geluInplace(hid_buf, rows * d_ff, diag);

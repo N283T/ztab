@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const compute = @import("compute.zig");
 
 pub const Mode = enum { rf, et };
 pub const Task = enum { classification, regression };
@@ -64,17 +65,40 @@ pub const Model = struct {
     }
 
     pub fn predict(self: *const Model, x: []const f32, n_rows: usize, out: []f64) void {
-        const od = self.out_dim;
-        @memset(out[0 .. n_rows * od], 0.0);
+        self.predictPool(null, x, n_rows, out);
+    }
+
+    pub fn predictPool(self: *const Model, pool: ?*compute.Pool, x: []const f32, n_rows: usize, out: []f64) void {
         const inv: f64 = if (self.trees.len > 0) 1.0 / @as(f64, @floatFromInt(self.trees.len)) else 0.0;
-        for (0..n_rows) |r| {
-            const row = x[r * self.num_features .. (r + 1) * self.num_features];
-            for (self.trees) |*t| {
-                const lv = t.predictRow(row);
-                for (0..od) |k| out[r * od + k] += lv[k];
+        const Ctx = struct {
+            m: *const Model,
+            x: []const f32,
+            out: []f64,
+            inv: f64,
+
+            fn body(ctx: *@This(), start: usize, end: usize) void {
+                const od = ctx.m.out_dim;
+                const nf = ctx.m.num_features;
+                for (start..end) |r| {
+                    const dst = ctx.out[r * od .. (r + 1) * od];
+                    @memset(dst, 0.0);
+                    const row = ctx.x[r * nf .. (r + 1) * nf];
+                    for (ctx.m.trees) |*t| {
+                        const lv = t.predictRow(row);
+                        for (0..od) |k| dst[k] += lv[k];
+                    }
+                    for (0..od) |k| dst[k] *= ctx.inv;
+                }
             }
-            for (0..od) |k| out[r * od + k] *= inv;
+        };
+        var ctx: Ctx = .{ .m = self, .x = x, .out = out, .inv = inv };
+        if (pool) |p| {
+            if (p.n_workers > 0 and n_rows >= 128) {
+                p.parallelFor(n_rows, 32, &ctx, Ctx.body);
+                return;
+            }
         }
+        Ctx.body(&ctx, 0, n_rows);
     }
 };
 
@@ -352,6 +376,7 @@ pub fn train(
     n_rows: usize,
     n_features: usize,
     params: TrainParams,
+    pool: ?*compute.Pool,
 ) !Model {
     const out_dim: usize = if (params.task == .classification) @max(@as(usize, 2), params.num_class) else 1;
     const y_mat = try allocator.alloc(f64, n_rows * out_dim);
@@ -371,11 +396,70 @@ pub fn train(
     var built: usize = 0;
     errdefer for (trees[0..built]) |t| t.deinit(allocator);
 
-    var prng = std.Random.DefaultPrng.init(params.seed);
-    const rng = prng.random();
-    for (0..params.n_trees) |ti| {
-        trees[ti] = try buildTree(allocator, x, y_mat, n_rows, n_features, out_dim, params, rng, null);
-        built += 1;
+    const use_par = if (pool) |p| (p.n_workers > 0 and params.n_trees >= 4) else false;
+    if (use_par) {
+        const tmp_trees = try allocator.alloc(Tree, params.n_trees);
+        defer allocator.free(tmp_trees);
+        const Ctx = struct {
+            x: []const f32,
+            y_mat: []const f64,
+            n_rows: usize,
+            n_features: usize,
+            out_dim: usize,
+            params: TrainParams,
+            tmp_trees: []Tree,
+            err_flag: std.atomic.Value(u8) = .init(0),
+
+            fn body(ctx: *@This(), start: usize, end: usize) void {
+                for (start..end) |ti| {
+                    var prng = std.Random.DefaultPrng.init(ctx.params.seed +% @as(u64, ti) *% 0x9E3779B97F4A7C15);
+                    ctx.tmp_trees[ti] = buildTree(
+                        std.heap.smp_allocator,
+                        ctx.x,
+                        ctx.y_mat,
+                        ctx.n_rows,
+                        ctx.n_features,
+                        ctx.out_dim,
+                        ctx.params,
+                        prng.random(),
+                        null,
+                    ) catch {
+                        ctx.err_flag.store(1, .release);
+                        return;
+                    };
+                }
+            }
+        };
+        var ctx: Ctx = .{
+            .x = x,
+            .y_mat = y_mat,
+            .n_rows = n_rows,
+            .n_features = n_features,
+            .out_dim = out_dim,
+            .params = params,
+            .tmp_trees = tmp_trees,
+        };
+        pool.?.parallelFor(params.n_trees, 1, &ctx, Ctx.body);
+        if (ctx.err_flag.load(.acquire) != 0) {
+            for (tmp_trees) |t| t.deinit(std.heap.smp_allocator);
+            return error.OutOfMemory;
+        }
+        for (0..params.n_trees) |ti| {
+            const tt = tmp_trees[ti];
+            defer tt.deinit(std.heap.smp_allocator);
+            const nodes = try allocator.dupe(Node, tt.nodes);
+            errdefer allocator.free(nodes);
+            const lvs = try allocator.dupe(f64, tt.leaf_vals);
+            trees[ti] = .{ .nodes = nodes, .leaf_vals = lvs, .out_dim = tt.out_dim };
+            built += 1;
+        }
+    } else {
+        var prng = std.Random.DefaultPrng.init(params.seed);
+        const rng = prng.random();
+        for (0..params.n_trees) |ti| {
+            trees[ti] = try buildTree(allocator, x, y_mat, n_rows, n_features, out_dim, params, rng, null);
+            built += 1;
+        }
     }
 
     return .{
@@ -499,7 +583,7 @@ test "random forest, extra trees, and OOB p-value filter" {
         y_noise[r] = rand.floatNorm(f64);
     }
 
-    var rf = try train(allocator, x, y_clf, n, f, .{ .mode = .rf, .task = .classification, .n_trees = 40, .num_class = 2 });
+    var rf = try train(allocator, x, y_clf, n, f, .{ .mode = .rf, .task = .classification, .n_trees = 40, .num_class = 2 }, null);
     defer rf.deinit();
     const p = try allocator.alloc(f64, n * 2);
     defer allocator.free(p);

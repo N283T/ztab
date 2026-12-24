@@ -405,19 +405,8 @@ pub const Model = struct {
             defer src_train.deinit();
 
             for (self.col_blocks) |blk| {
-                // Broadcast ind_vectors [num_inds, E] -> [G, num_inds, E] and copy train slice [G, n_train, E]
-                try eng.sync(diag);
-                {
-                    const iv = blk.ind_vectors.slice(f32)[0 .. num_inds * E];
-                    const idst = ind_buf.slice(f32);
-                    for (0..G) |g| @memcpy(idst[g * num_inds * E .. (g + 1) * num_inds * E], iv);
-
-                    const cs = col_emb.slice(f32);
-                    const ts = src_train.slice(f32);
-                    for (0..G) |g| {
-                        @memcpy(ts[g * n_train * E .. (g + 1) * n_train * E], cs[g * T * E .. (g * T + n_train) * E]);
-                    }
-                }
+                try eng.broadcastRows(blk.ind_vectors, ind_buf, G, num_inds, E, diag);
+                try eng.slice3dPrefix(col_emb, src_train, G, T, n_train, E, diag);
                 // attn1: Q = ind_buf [G, num_inds, E], KV = src_train [G, n_train, E] -> hidden_buf [G, num_inds, E]
                 try runMhaBlock(
                     eng,
@@ -512,14 +501,7 @@ pub const Model = struct {
             // Last block: Q = CLS tokens [T, n_cls, E], KV = full row_in [T, L_row, E] with RoPE!
             const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
             defer cls_q.deinit();
-            try eng.sync(diag);
-            {
-                const rs = row_in.slice(f32);
-                const cq = cls_q.slice(f32);
-                for (0..T) |r| {
-                    @memcpy(cq[r * n_cls * E .. (r + 1) * n_cls * E], rs[r * L_row * E .. r * L_row * E + n_cls * E]);
-                }
-            }
+            try eng.slice3dPrefix(row_in, cls_q, T, L_row, n_cls, E, diag);
             const last_blk = self.row_blocks[self.cfg.row_num_blocks - 1];
             try runMhaBlock(
                 eng,
@@ -883,8 +865,7 @@ fn runMhaBlock(
     // 6. Output projection + residual
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
-        try eng.sync(diag);
-        @memcpy(out.slice(f32)[0 .. nq * E], q_in.slice(f32)[0 .. nq * E]);
+        try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
 

@@ -211,21 +211,61 @@ inline fn sigmoid(x: f64) f64 {
     }
 }
 
+const V8 = @Vector(8, f32);
+
 fn linearFwd1(x: []const f32, w: []const f32, b: []const f32, y: []f32, out_d: usize, in_d: usize) void {
     for (0..out_d) |i| {
-        var acc: f32 = b[i];
         const wi = w[i * in_d .. (i + 1) * in_d];
-        for (0..in_d) |j| acc += wi[j] * x[j];
+        var vsum: V8 = @splat(0.0);
+        var j: usize = 0;
+        while (j + 8 <= in_d) : (j += 8) {
+            const vw: V8 = wi[j..][0..8].*;
+            const vx: V8 = x[j..][0..8].*;
+            vsum += vw * vx;
+        }
+        var acc: f32 = b[i] + @reduce(.Add, vsum);
+        while (j < in_d) : (j += 1) acc += wi[j] * x[j];
         y[i] = acc;
     }
 }
 
 fn linearFwdAdd1(x: []const f32, w: []const f32, b: []const f32, y: []f32, out_d: usize, in_d: usize) void {
     for (0..out_d) |i| {
-        var acc: f32 = b[i];
         const wi = w[i * in_d .. (i + 1) * in_d];
-        for (0..in_d) |j| acc += wi[j] * x[j];
+        var vsum: V8 = @splat(0.0);
+        var j: usize = 0;
+        while (j + 8 <= in_d) : (j += 8) {
+            const vw: V8 = wi[j..][0..8].*;
+            const vx: V8 = x[j..][0..8].*;
+            vsum += vw * vx;
+        }
+        var acc: f32 = b[i] + @reduce(.Add, vsum);
+        while (j < in_d) : (j += 1) acc += wi[j] * x[j];
         y[i] += acc;
+    }
+}
+
+fn linearBwdV8(d_out: []const f32, w: []const f32, w_g: []f32, b_g: []f32, act: []const f32, d_in: []f32, out_d: usize, in_d: usize) void {
+    @memset(d_in[0..in_d], 0.0);
+    for (0..out_d) |i| {
+        const di = d_out[i];
+        b_g[i] += di;
+        const vdi: V8 = @splat(di);
+        const wi = w[i * in_d .. (i + 1) * in_d];
+        const gi = w_g[i * in_d .. (i + 1) * in_d];
+        var j: usize = 0;
+        while (j + 8 <= in_d) : (j += 8) {
+            const va: V8 = act[j..][0..8].*;
+            const vw: V8 = wi[j..][0..8].*;
+            const vg: V8 = gi[j..][0..8].*;
+            const vd: V8 = d_in[j..][0..8].*;
+            gi[j..][0..8].* = vg + vdi * va;
+            d_in[j..][0..8].* = vd + vdi * vw;
+        }
+        while (j < in_d) : (j += 1) {
+            gi[j] += di * act[j];
+            d_in[j] += di * wi[j];
+        }
     }
 }
 
@@ -500,19 +540,9 @@ pub fn train(
                 }
 
                 // Backprop out head
-                @memset(d_norm, 0.0);
                 {
                     const nm = b_norm[nb * h .. (nb + 1) * h];
-                    for (0..od) |k| {
-                        const dk = d_logits[k];
-                        out_b.g[k] += dk;
-                        const owk = out_w.w[k * h .. (k + 1) * h];
-                        const ogk = out_w.g[k * h .. (k + 1) * h];
-                        for (0..h) |i| {
-                            ogk[i] += dk * nm[i];
-                            d_norm[i] += dk * owk[i];
-                        }
-                    }
+                    linearBwdV8(d_logits, out_w.w, out_w.g, out_b.g, nm, d_norm, od, h);
                     // Backprop out LayerNorm -> d_cur
                     const xh = b_xhat[nb * h .. (nb + 1) * h];
                     var sum_dxh: f32 = 0;
@@ -541,34 +571,14 @@ pub fn train(
                     const xh = b_xhat[bi * h .. (bi + 1) * h];
 
                     // fc2 backward
-                    @memset(d_hid, 0.0);
-                    for (0..h) |i| {
-                        const di = d_cur[i];
-                        bk.fc2_b.g[i] += di;
-                        const wi = bk.fc2_w.w[i * h .. (i + 1) * h];
-                        const gi = bk.fc2_w.g[i * h .. (i + 1) * h];
-                        for (0..h) |j| {
-                            gi[j] += di * hid[j];
-                            d_hid[j] += di * wi[j];
-                        }
-                    }
+                    linearBwdV8(d_cur, bk.fc2_w.w, bk.fc2_w.g, bk.fc2_b.g, hid, d_hid, h, h);
                     // SiLU backward
                     for (0..h) |i| {
                         const sig = 1.0 / (1.0 + @exp(-pre[i]));
                         d_hid[i] *= sig * (1.0 + pre[i] * (1.0 - sig));
                     }
                     // fc1 backward
-                    @memset(d_norm, 0.0);
-                    for (0..h) |i| {
-                        const di = d_hid[i];
-                        bk.fc1_b.g[i] += di;
-                        const wi = bk.fc1_w.w[i * h .. (i + 1) * h];
-                        const gi = bk.fc1_w.g[i * h .. (i + 1) * h];
-                        for (0..h) |j| {
-                            gi[j] += di * nm[j];
-                            d_norm[j] += di * wi[j];
-                        }
-                    }
+                    linearBwdV8(d_hid, bk.fc1_w.w, bk.fc1_w.g, bk.fc1_b.g, nm, d_norm, h, h);
                     // LayerNorm backward + residual skip (d_cur += d_ln_in)
                     var sum_dxh: f32 = 0;
                     var sum_dxh_xh: f32 = 0;
@@ -589,8 +599,15 @@ pub fn train(
                 for (0..h) |i| {
                     const di = d_cur[i];
                     in_b.g[i] += di;
+                    const vdi: V8 = @splat(di);
                     const gi = in_w.g[i * in_dim .. (i + 1) * in_dim];
-                    for (0..in_dim) |j| gi[j] += di * xr[j];
+                    var j: usize = 0;
+                    while (j + 8 <= in_dim) : (j += 8) {
+                        const vx: V8 = xr[j..][0..8].*;
+                        const vg: V8 = gi[j..][0..8].*;
+                        gi[j..][0..8].* = vg + vdi * vx;
+                    }
+                    while (j < in_dim) : (j += 1) gi[j] += di * xr[j];
                 }
             }
 

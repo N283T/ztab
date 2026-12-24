@@ -62,6 +62,7 @@ def main() -> None:
             print(f"\n--- {title} ---")
             for dev, pf, lbl in [
                 ("metal", None, "Metal FP32"),
+                ("metal", "--f16", "Metal FP16"),
                 ("metal", "--bf16", "Metal BF16"),
                 ("metal", "--q8", "Metal Q8"),
                 ("cpu", None, "CPU FP32"),

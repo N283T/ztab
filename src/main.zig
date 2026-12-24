@@ -90,7 +90,7 @@ fn usage() void {
         \\  --out <preds.csv>         Output predictions CSV path
         \\  --device <auto|metal|cpu> Compute backend (default: auto)
         \\  --threads <N>             CPU worker threads (default: auto)
-        \\  --bf16 / --q8             BF16 or fused Group-32 INT8 weights (Metal/CPU)
+        \\  --f16 / --bf16 / --q8     FP16, BF16, or fused Group-32 INT8 weights (Metal/CPU)
         \\  --weights <path>          Model .safetensors path (auto-detected under ~/.cache/ztab/)
         \\  --ensemble <K>            Feature-permutation ensemble size (default: 1)
         \\  --seed <N>                Random seed (default: 42)
@@ -122,6 +122,7 @@ fn usage() void {
 fn precLabel(p: ztab.compute.WeightDType) []const u8 {
     return switch (p) {
         .f32 => "FP32",
+        .f16 => "FP16",
         .bf16 => "BF16",
         .q8 => "Q8",
     };
@@ -155,6 +156,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !?CliOpts {
         } else if (std.mem.eql(u8, arg, "--device")) {
             const v = try nextVal(args, &idx);
             if (std.mem.eql(u8, v, "auto")) opts.device = .auto else if (std.mem.eql(u8, v, "metal")) opts.device = .metal else if (std.mem.eql(u8, v, "cpu")) opts.device = .cpu else return error.InvalidDevice;
+        } else if (std.mem.eql(u8, arg, "--f16")) {
+            opts.precision = .f16;
         } else if (std.mem.eql(u8, arg, "--bf16")) {
             opts.precision = .bf16;
         } else if (std.mem.eql(u8, arg, "--q8")) {
@@ -603,6 +606,8 @@ pub fn main(init: std.process.Init) !void {
             var model: ztab.xgboost.Model = undefined;
             var owned_map: ?ztab.csv.CategoryMap = null;
             defer if (owned_map) |*m| m.deinit();
+            const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+            defer pool.destroy();
             if (opts.xgb_load) |mp| {
                 model = try ztab.xgboost.Model.loadJson(allocator, mp);
             } else {
@@ -621,7 +626,7 @@ pub fn main(init: std.process.Init) !void {
                     .max_depth = opts.max_depth,
                     .reg_lambda = opts.lambda_l2,
                     .seed = opts.seed,
-                });
+                }, pool);
                 std.debug.print("ztab xgb trained {d} trees on {d}x{d} in {d}ms\n", .{ model.trees.len, loaded_tr.table.n_rows, loaded_tr.table.n_features, nowMs() - t0 });
                 if (opts.xgb_save) |sp| try model.saveJson(allocator, sp);
             }
@@ -632,7 +637,7 @@ pub fn main(init: std.process.Init) !void {
                 const out_dim = model.numOutputs();
                 const p64 = try allocator.alloc(f64, loaded_te.table.n_rows * out_dim);
                 const t0 = nowMs();
-                model.predict(loaded_te.table.x, loaded_te.table.n_rows, p64);
+                model.predictPool(pool, loaded_te.table.x, loaded_te.table.n_rows, p64);
                 const preds = try f64ToF32(allocator, p64);
                 std.debug.print("ztab xgb predicted {d} rows in {d}ms\n", .{ loaded_te.table.n_rows, nowMs() - t0 });
                 if (loaded_te.table.y) |yt| printMetrics(yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
@@ -644,6 +649,8 @@ pub fn main(init: std.process.Init) !void {
             var model: ztab.catboost.Model = undefined;
             var owned_map: ?ztab.csv.CategoryMap = null;
             defer if (owned_map) |*m| m.deinit();
+            const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+            defer pool.destroy();
             if (opts.catboost_load) |mp| {
                 model = try ztab.catboost.Model.loadJson(allocator, mp);
             } else {
@@ -662,7 +669,7 @@ pub fn main(init: std.process.Init) !void {
                     .depth = opts.max_depth,
                     .l2_leaf_reg = opts.lambda_l2,
                     .seed = opts.seed,
-                });
+                }, pool);
                 std.debug.print("ztab catboost trained {d} oblivious trees on {d}x{d} in {d}ms\n", .{ model.trees.len, loaded_tr.table.n_rows, loaded_tr.table.n_features, nowMs() - t0 });
                 if (opts.catboost_save) |sp| try model.saveJson(allocator, sp);
             }
@@ -701,6 +708,8 @@ pub fn main(init: std.process.Init) !void {
 
             switch (opts.model) {
                 .rf, .et => {
+                    const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+                    defer pool.destroy();
                     var fm = try ztab.forest.train(allocator, loaded_tr.table.x, y_tr, n_tr, nf, .{
                         .mode = if (opts.model == .rf) .rf else .et,
                         .task = if (is_clf) .classification else .regression,
@@ -709,11 +718,11 @@ pub fn main(init: std.process.Init) !void {
                         .num_class = nc,
                         .bootstrap = (opts.model == .rf),
                         .seed = opts.seed,
-                    });
+                    }, pool);
                     defer fm.deinit();
                     out_dim = fm.out_dim;
                     p64 = try allocator.alloc(f64, n_te * out_dim);
-                    fm.predict(loaded_te.table.x, n_te, p64);
+                    fm.predictPool(pool, loaded_te.table.x, n_te, p64);
                 },
                 .ridge => {
                     var rm = try ztab.linear.trainRidge(allocator, loaded_tr.table.x, y_tr, n_tr, nf, opts.alpha);

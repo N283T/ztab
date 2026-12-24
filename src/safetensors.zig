@@ -291,6 +291,33 @@ pub const Store = struct {
         return info;
     }
 
+    /// Decode any float tensor (F32, BF16, F16) into IEEE-754 F16 u16 bits.
+    pub fn readF16Into(self: *const Store, name: []const u8, dst: []u16) !TensorInfo {
+        const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        const n = info.numel();
+        if (dst.len != n) return error.ShapeMismatch;
+        const raw = self.rawBytes(info);
+        switch (info.dtype) {
+            .f16 => {
+                @memcpy(std.mem.sliceAsBytes(dst), raw);
+            },
+            .f32 => {
+                for (0..n) |i| {
+                    const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                    dst[i] = f32ToF16(@bitCast(bits));
+                }
+            },
+            .bf16 => {
+                for (0..n) |i| {
+                    const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                    dst[i] = f32ToF16(bf16ToF32(bits));
+                }
+            },
+            else => return error.UnsupportedDType,
+        }
+        return info;
+    }
+
     pub fn readF32Alloc(self: *const Store, allocator: Allocator, name: []const u8) !struct { info: TensorInfo, data: []f32 } {
         const info = self.tensors.get(name) orelse return error.TensorNotFound;
         const data = try allocator.alloc(f32, info.numel());
@@ -299,6 +326,16 @@ pub const Store = struct {
         return .{ .info = info, .data = data };
     }
 };
+
+pub inline fn f32ToF16(v: f32) u16 {
+    const h: f16 = @floatCast(v);
+    return @bitCast(h);
+}
+
+pub inline fn f16ToF32(h: u16) f32 {
+    const hf: f16 = @bitCast(h);
+    return @floatCast(hf);
+}
 
 pub inline fn f32BitsToBf16(bits: u32) u16 {
     if ((bits & 0x7fff_ffff) > 0x7f80_0000) {

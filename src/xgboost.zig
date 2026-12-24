@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const compute = @import("compute.zig");
 
 pub const Objective = enum {
     regression,
@@ -78,18 +79,44 @@ pub const Model = struct {
     }
 
     pub fn predictRaw(self: *const Model, x: []const f32, n_rows: usize, out: []f64) void {
-        const n_out = self.numOutputs();
-        for (0..n_rows) |r| {
-            const row = x[r * self.num_features .. (r + 1) * self.num_features];
-            for (0..n_out) |c| out[r * n_out + c] = self.base_scores[c];
-            for (self.trees) |*t| {
-                out[r * n_out + t.class_idx] += t.predictRow(row);
+        self.predictRawPool(null, x, n_rows, out);
+    }
+
+    pub fn predictRawPool(self: *const Model, pool: ?*compute.Pool, x: []const f32, n_rows: usize, out: []f64) void {
+        const Ctx = struct {
+            m: *const Model,
+            x: []const f32,
+            out: []f64,
+            n_out: usize,
+
+            fn body(ctx: *@This(), start: usize, end: usize) void {
+                const nf = ctx.m.num_features;
+                const no = ctx.n_out;
+                for (start..end) |r| {
+                    const row = ctx.x[r * nf .. (r + 1) * nf];
+                    for (0..no) |c| ctx.out[r * no + c] = ctx.m.base_scores[c];
+                    for (ctx.m.trees) |*t| {
+                        ctx.out[r * no + t.class_idx] += t.predictRow(row);
+                    }
+                }
+            }
+        };
+        var ctx: Ctx = .{ .m = self, .x = x, .out = out, .n_out = self.numOutputs() };
+        if (pool) |p| {
+            if (p.n_workers > 0 and n_rows >= 256) {
+                p.parallelFor(n_rows, 32, &ctx, Ctx.body);
+                return;
             }
         }
+        Ctx.body(&ctx, 0, n_rows);
     }
 
     pub fn predict(self: *const Model, x: []const f32, n_rows: usize, out: []f64) void {
-        self.predictRaw(x, n_rows, out);
+        self.predictPool(null, x, n_rows, out);
+    }
+
+    pub fn predictPool(self: *const Model, pool: ?*compute.Pool, x: []const f32, n_rows: usize, out: []f64) void {
+        self.predictRawPool(pool, x, n_rows, out);
         const n_out = self.numOutputs();
         switch (self.objective) {
             .regression => {},
@@ -420,6 +447,371 @@ const FeatureBins = struct {
     const NAN_BIN: u16 = 0xFFFF;
 };
 
+const ActiveNode = struct {
+    node_idx: usize,
+    start: usize,
+    end: usize,
+    depth: usize,
+    g_sum: f64,
+    h_sum: f64,
+};
+
+const SplitCand = struct {
+    found: bool = false,
+    gain: f64 = 0.0,
+    feat: usize = 0,
+    bin: usize = 0,
+    default_left: bool = true,
+    gl: f64 = 0.0,
+    hl: f64 = 0.0,
+};
+
+const TreeScratch = struct {
+    hist_g: []f64,
+    hist_h: []f64,
+    row_idxs: []usize,
+    tmp_idxs: []usize,
+    feat_order: []usize,
+    queue: std.ArrayList(ActiveNode) = .empty,
+    lc_list: std.ArrayList(i32) = .empty,
+    rc_list: std.ArrayList(i32) = .empty,
+    si_list: std.ArrayList(u32) = .empty,
+    sc_list: std.ArrayList(f32) = .empty,
+    dl_list: std.ArrayList(bool) = .empty,
+    cands: []SplitCand,
+
+    fn init(allocator: Allocator, n_rows: usize, n_features: usize, max_bin: usize) !TreeScratch {
+        const hist_g = try allocator.alloc(f64, max_bin + 1);
+        errdefer allocator.free(hist_g);
+        const hist_h = try allocator.alloc(f64, max_bin + 1);
+        errdefer allocator.free(hist_h);
+        const row_idxs = try allocator.alloc(usize, n_rows);
+        errdefer allocator.free(row_idxs);
+        const tmp_idxs = try allocator.alloc(usize, n_rows);
+        errdefer allocator.free(tmp_idxs);
+        const feat_order = try allocator.alloc(usize, n_features);
+        errdefer allocator.free(feat_order);
+        const cands = try allocator.alloc(SplitCand, n_features);
+        errdefer allocator.free(cands);
+        return .{
+            .hist_g = hist_g,
+            .hist_h = hist_h,
+            .row_idxs = row_idxs,
+            .tmp_idxs = tmp_idxs,
+            .feat_order = feat_order,
+            .cands = cands,
+        };
+    }
+
+    fn deinit(self: *TreeScratch, allocator: Allocator) void {
+        allocator.free(self.hist_g);
+        allocator.free(self.hist_h);
+        allocator.free(self.row_idxs);
+        allocator.free(self.tmp_idxs);
+        allocator.free(self.feat_order);
+        allocator.free(self.cands);
+        self.queue.deinit(allocator);
+        self.lc_list.deinit(allocator);
+        self.rc_list.deinit(allocator);
+        self.si_list.deinit(allocator);
+        self.sc_list.deinit(allocator);
+        self.dl_list.deinit(allocator);
+    }
+};
+
+fn evalFeatureBest(
+    f: usize,
+    bins: []const FeatureBins,
+    qdata: []const u16,
+    n_rows: usize,
+    row_slice: []const usize,
+    grads: []const f64,
+    hess: []const f64,
+    node_g: f64,
+    node_h: f64,
+    parent_score: f64,
+    params: TrainParams,
+    hist_g: []f64,
+    hist_h: []f64,
+) SplitCand {
+    const nb = bins[f].n_bins;
+    if (nb <= 1) return .{};
+    const col_q = qdata[f * n_rows .. (f + 1) * n_rows];
+    @memset(hist_g[0..nb], 0.0);
+    @memset(hist_h[0..nb], 0.0);
+    var nan_g: f64 = 0.0;
+    var nan_h: f64 = 0.0;
+
+    for (row_slice) |r| {
+        const b = col_q[r];
+        if (b == FeatureBins.NAN_BIN) {
+            nan_g += grads[r];
+            nan_h += hess[r];
+        } else {
+            hist_g[b] += grads[r];
+            hist_h[b] += hess[r];
+        }
+    }
+
+    var best: SplitCand = .{};
+    var gl: f64 = 0.0;
+    var hl: f64 = 0.0;
+    for (0..nb - 1) |b| {
+        gl += hist_g[b];
+        hl += hist_h[b];
+        const gr = node_g - gl - nan_g;
+        const hr = node_h - hl - nan_h;
+
+        if (hl >= params.min_child_weight and (hr + nan_h) >= params.min_child_weight) {
+            const gain = 0.5 * (calcScore(gl, hl, params.reg_lambda, params.reg_alpha) +
+                calcScore(gr + nan_g, hr + nan_h, params.reg_lambda, params.reg_alpha) - parent_score) - params.gamma;
+            if (gain > best.gain) {
+                best = .{ .found = true, .gain = gain, .feat = f, .bin = b, .default_left = false, .gl = gl, .hl = hl };
+            }
+        }
+        if ((gl + nan_g) >= params.min_child_weight and hr >= params.min_child_weight) {
+            const gain = 0.5 * (calcScore(gl + nan_g, hl + nan_h, params.reg_lambda, params.reg_alpha) +
+                calcScore(gr, hr, params.reg_lambda, params.reg_alpha) - parent_score) - params.gamma;
+            if (gain > best.gain) {
+                best = .{ .found = true, .gain = gain, .feat = f, .bin = b, .default_left = true, .gl = gl + nan_g, .hl = hl + nan_h };
+            }
+        }
+    }
+    return best;
+}
+
+fn buildXgbTree(
+    allocator: Allocator,
+    bins: []const FeatureBins,
+    qdata: []const u16,
+    n_rows: usize,
+    n_features: usize,
+    max_bin: usize,
+    grads: []const f64,
+    hess: []const f64,
+    class_idx: usize,
+    params: TrainParams,
+    seed: u64,
+    sc: *TreeScratch,
+    pool: ?*compute.Pool,
+) !Tree {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var n_sub: usize = 0;
+    for (0..n_rows) |r| {
+        if (params.subsample >= 1.0 or rng.float(f64) < params.subsample) {
+            sc.row_idxs[n_sub] = r;
+            n_sub += 1;
+        }
+    }
+    if (n_sub == 0) {
+        sc.row_idxs[0] = 0;
+        n_sub = 1;
+    }
+
+    for (0..n_features) |f| sc.feat_order[f] = f;
+    const n_col_sub: usize = if (params.colsample_bytree >= 1.0)
+        n_features
+    else blk: {
+        rng.shuffle(usize, sc.feat_order);
+        break :blk @max(@as(usize, 1), @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(n_features)) * params.colsample_bytree))));
+    };
+
+    var g_root: f64 = 0;
+    var h_root: f64 = 0;
+    for (sc.row_idxs[0..n_sub]) |r| {
+        g_root += grads[r];
+        h_root += hess[r];
+    }
+
+    sc.lc_list.clearRetainingCapacity();
+    sc.rc_list.clearRetainingCapacity();
+    sc.si_list.clearRetainingCapacity();
+    sc.sc_list.clearRetainingCapacity();
+    sc.dl_list.clearRetainingCapacity();
+    sc.queue.clearRetainingCapacity();
+
+    try sc.lc_list.append(allocator, -1);
+    try sc.rc_list.append(allocator, -1);
+    try sc.si_list.append(allocator, 0);
+    try sc.sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(g_root, h_root, params.reg_lambda, params.reg_alpha)));
+    try sc.dl_list.append(allocator, true);
+    try sc.queue.append(allocator, .{ .node_idx = 0, .start = 0, .end = n_sub, .depth = 0, .g_sum = g_root, .h_sum = h_root });
+
+    var qhead: usize = 0;
+    while (qhead < sc.queue.items.len) : (qhead += 1) {
+        const node = sc.queue.items[qhead];
+        const total = node.end - node.start;
+        if (node.depth >= params.max_depth or total < 2) continue;
+
+        const parent_score = calcScore(node.g_sum, node.h_sum, params.reg_lambda, params.reg_alpha);
+        var best: SplitCand = .{};
+        const row_slice = sc.row_idxs[node.start..node.end];
+
+        const use_par = if (pool) |p| (p.n_workers > 0 and n_col_sub >= 8 and total >= 64 and max_bin <= 257) else false;
+        if (use_par) {
+            const Ctx = struct {
+                bins: []const FeatureBins,
+                qdata: []const u16,
+                n_rows: usize,
+                feat_order: []const usize,
+                row_slice: []const usize,
+                grads: []const f64,
+                hess: []const f64,
+                node_g: f64,
+                node_h: f64,
+                parent_score: f64,
+                params: TrainParams,
+                cands: []SplitCand,
+
+                fn body(ctx: *@This(), start: usize, end: usize) void {
+                    var hg: [258]f64 = undefined;
+                    var hh: [258]f64 = undefined;
+                    for (start..end) |fi| {
+                        const f = ctx.feat_order[fi];
+                        ctx.cands[fi] = evalFeatureBest(
+                            f,
+                            ctx.bins,
+                            ctx.qdata,
+                            ctx.n_rows,
+                            ctx.row_slice,
+                            ctx.grads,
+                            ctx.hess,
+                            ctx.node_g,
+                            ctx.node_h,
+                            ctx.parent_score,
+                            ctx.params,
+                            &hg,
+                            &hh,
+                        );
+                    }
+                }
+            };
+            var ctx: Ctx = .{
+                .bins = bins,
+                .qdata = qdata,
+                .n_rows = n_rows,
+                .feat_order = sc.feat_order[0..n_col_sub],
+                .row_slice = row_slice,
+                .grads = grads,
+                .hess = hess,
+                .node_g = node.g_sum,
+                .node_h = node.h_sum,
+                .parent_score = parent_score,
+                .params = params,
+                .cands = sc.cands[0..n_col_sub],
+            };
+            pool.?.parallelFor(n_col_sub, 2, &ctx, Ctx.body);
+            for (sc.cands[0..n_col_sub]) |cand| {
+                if (cand.found and cand.gain > best.gain) best = cand;
+            }
+        } else {
+            for (sc.feat_order[0..n_col_sub]) |f| {
+                const cand = evalFeatureBest(
+                    f,
+                    bins,
+                    qdata,
+                    n_rows,
+                    row_slice,
+                    grads,
+                    hess,
+                    node.g_sum,
+                    node.h_sum,
+                    parent_score,
+                    params,
+                    sc.hist_g,
+                    sc.hist_h,
+                );
+                if (cand.found and cand.gain > best.gain) best = cand;
+            }
+        }
+
+        if (!best.found) continue;
+
+        const col_q = qdata[best.feat * n_rows .. (best.feat + 1) * n_rows];
+        var l_cnt: usize = 0;
+        var r_cnt: usize = 0;
+        for (row_slice) |r| {
+            const b = col_q[r];
+            const go_l = if (b == FeatureBins.NAN_BIN) best.default_left else (b <= best.bin);
+            if (go_l) {
+                sc.tmp_idxs[l_cnt] = r;
+                l_cnt += 1;
+            } else {
+                sc.tmp_idxs[total - 1 - r_cnt] = r;
+                r_cnt += 1;
+            }
+        }
+        if (l_cnt == 0 or r_cnt == 0) continue;
+        @memcpy(sc.row_idxs[node.start .. node.start + total], sc.tmp_idxs[0..total]);
+
+        const left_idx: usize = sc.lc_list.items.len;
+        const right_idx: usize = left_idx + 1;
+        const best_gr = node.g_sum - best.gl;
+        const best_hr = node.h_sum - best.hl;
+
+        sc.lc_list.items[node.node_idx] = @intCast(left_idx);
+        sc.rc_list.items[node.node_idx] = @intCast(right_idx);
+        sc.si_list.items[node.node_idx] = @intCast(best.feat);
+        sc.sc_list.items[node.node_idx] = bins[best.feat].thresholds[best.bin];
+        sc.dl_list.items[node.node_idx] = best.default_left;
+
+        try sc.lc_list.append(allocator, -1);
+        try sc.rc_list.append(allocator, -1);
+        try sc.si_list.append(allocator, 0);
+        try sc.sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(best.gl, best.hl, params.reg_lambda, params.reg_alpha)));
+        try sc.dl_list.append(allocator, true);
+
+        try sc.lc_list.append(allocator, -1);
+        try sc.rc_list.append(allocator, -1);
+        try sc.si_list.append(allocator, 0);
+        try sc.sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(best_gr, best_hr, params.reg_lambda, params.reg_alpha)));
+        try sc.dl_list.append(allocator, true);
+
+        try sc.queue.append(allocator, .{ .node_idx = left_idx, .start = node.start, .end = node.start + l_cnt, .depth = node.depth + 1, .g_sum = best.gl, .h_sum = best.hl });
+        try sc.queue.append(allocator, .{ .node_idx = right_idx, .start = node.start + l_cnt, .end = node.end, .depth = node.depth + 1, .g_sum = best_gr, .h_sum = best_hr });
+    }
+
+    const lc = try allocator.dupe(i32, sc.lc_list.items);
+    errdefer allocator.free(lc);
+    const rc = try allocator.dupe(i32, sc.rc_list.items);
+    errdefer allocator.free(rc);
+    const si = try allocator.dupe(u32, sc.si_list.items);
+    errdefer allocator.free(si);
+    const scond = try allocator.dupe(f32, sc.sc_list.items);
+    errdefer allocator.free(scond);
+    const dl = try allocator.dupe(bool, sc.dl_list.items);
+    return .{
+        .left_children = lc,
+        .right_children = rc,
+        .split_indices = si,
+        .split_conditions = scond,
+        .default_left = dl,
+        .class_idx = class_idx,
+    };
+}
+
+fn dupeTree(allocator: Allocator, src: Tree) !Tree {
+    const lc = try allocator.dupe(i32, src.left_children);
+    errdefer allocator.free(lc);
+    const rc = try allocator.dupe(i32, src.right_children);
+    errdefer allocator.free(rc);
+    const si = try allocator.dupe(u32, src.split_indices);
+    errdefer allocator.free(si);
+    const sc = try allocator.dupe(f32, src.split_conditions);
+    errdefer allocator.free(sc);
+    const dl = try allocator.dupe(bool, src.default_left);
+    return .{
+        .left_children = lc,
+        .right_children = rc,
+        .split_indices = si,
+        .split_conditions = sc,
+        .default_left = dl,
+        .class_idx = src.class_idx,
+    };
+}
+
 pub fn train(
     allocator: Allocator,
     x: []const f32,
@@ -427,6 +819,7 @@ pub fn train(
     n_rows: usize,
     n_features: usize,
     params: TrainParams,
+    pool: ?*compute.Pool,
 ) !Model {
     const n_out: usize = if (params.objective == .multiclass) @max(@as(usize, 2), params.num_class) else 1;
     const base_scores = try allocator.alloc(f64, n_out);
@@ -507,28 +900,19 @@ pub fn train(
         }
     }
 
-    const preds = try allocator.alloc(f64, n_rows * n_out);
+    // SoA predictions [n_out, n_rows] for cache locality and zero false sharing across classes
+    const preds = try allocator.alloc(f64, n_out * n_rows);
     defer allocator.free(preds);
-    for (0..n_rows) |r| {
-        for (0..n_out) |c| preds[r * n_out + c] = base_scores[c];
+    for (0..n_out) |c| {
+        @memset(preds[c * n_rows .. (c + 1) * n_rows], base_scores[c]);
     }
 
-    const grads = try allocator.alloc(f64, n_rows);
+    const grads = try allocator.alloc(f64, n_out * n_rows);
     defer allocator.free(grads);
-    const hess = try allocator.alloc(f64, n_rows);
+    const hess = try allocator.alloc(f64, n_out * n_rows);
     defer allocator.free(hess);
-
-    const hist_g = try allocator.alloc(f64, max_bin + 1);
-    defer allocator.free(hist_g);
-    const hist_h = try allocator.alloc(f64, max_bin + 1);
-    defer allocator.free(hist_h);
-
-    const row_idxs = try allocator.alloc(usize, n_rows);
-    defer allocator.free(row_idxs);
-    const tmp_idxs = try allocator.alloc(usize, n_rows);
-    defer allocator.free(tmp_idxs);
-    const feat_order = try allocator.alloc(usize, n_features);
-    defer allocator.free(feat_order);
+    const probs = try allocator.alloc(f64, n_out);
+    defer allocator.free(probs);
 
     const n_trees = params.n_estimators * n_out;
     const trees = try allocator.alloc(Tree, n_trees);
@@ -536,250 +920,166 @@ pub fn train(
     var built: usize = 0;
     errdefer for (trees[0..built]) |t| t.deinit(allocator);
 
-    var prng = std.Random.DefaultPrng.init(params.seed);
-    const rng = prng.random();
+    const par_classes = if (pool) |p| (n_out > 1 and p.n_workers > 0) else false;
+    const n_cls_workers: usize = if (par_classes) @min(n_out, pool.?.n_threads) else 1;
+    const worker_sc = try allocator.alloc(TreeScratch, n_cls_workers);
+    var ws_init: usize = 0;
+    defer {
+        const ws_alloc = if (par_classes) std.heap.smp_allocator else allocator;
+        for (worker_sc[0..ws_init]) |*ws| ws.deinit(ws_alloc);
+        allocator.free(worker_sc);
+    }
+    const ws_alloc = if (par_classes) std.heap.smp_allocator else allocator;
+    while (ws_init < n_cls_workers) : (ws_init += 1) {
+        worker_sc[ws_init] = try TreeScratch.init(ws_alloc, n_rows, n_features, max_bin);
+    }
 
-    const ActiveNode = struct {
-        node_idx: usize,
-        start: usize,
-        end: usize,
-        depth: usize,
-        g_sum: f64,
-        h_sum: f64,
-    };
+    const tmp_trees: []Tree = if (par_classes) try allocator.alloc(Tree, n_out) else &.{};
+    defer if (par_classes) allocator.free(tmp_trees);
 
-    var queue: std.ArrayList(ActiveNode) = .empty;
-    defer queue.deinit(allocator);
-
-    var lc_list: std.ArrayList(i32) = .empty;
-    defer lc_list.deinit(allocator);
-    var rc_list: std.ArrayList(i32) = .empty;
-    defer rc_list.deinit(allocator);
-    var si_list: std.ArrayList(u32) = .empty;
-    defer si_list.deinit(allocator);
-    var sc_list: std.ArrayList(f32) = .empty;
-    defer sc_list.deinit(allocator);
-    var dl_list: std.ArrayList(bool) = .empty;
-    defer dl_list.deinit(allocator);
-
-    const probs = try allocator.alloc(f64, n_out);
-    defer allocator.free(probs);
-
-    for (0..params.n_estimators) |_| {
-        for (0..n_out) |c| {
-            // Compute gradients & hessians
-            switch (params.objective) {
-                .regression => {
-                    for (0..n_rows) |r| {
-                        grads[r] = preds[r] - y[r];
-                        hess[r] = 1.0;
-                    }
-                },
-                .binary => {
-                    for (0..n_rows) |r| {
-                        const p = sigmoid(preds[r]);
-                        grads[r] = p - y[r];
-                        hess[r] = @max(p * (1.0 - p), 1e-16);
-                    }
-                },
-                .multiclass => {
-                    for (0..n_rows) |r| {
-                        const row_p = preds[r * n_out .. (r + 1) * n_out];
-                        var m: f64 = row_p[0];
-                        for (row_p[1..]) |v| m = @max(m, v);
-                        var s: f64 = 0;
-                        for (0..n_out) |k| {
-                            const ev = @exp(row_p[k] - m);
-                            probs[k] = ev;
-                            s += ev;
-                        }
-                        const p = probs[c] / s;
-                        const target: f64 = if (@as(usize, @intFromFloat(@round(y[r]))) == c) 1.0 else 0.0;
-                        grads[r] = p - target;
-                        hess[r] = @max(2.0 * p * (1.0 - p), 1e-16);
-                    }
-                },
-            }
-
-            // Subsample rows
-            var n_sub: usize = 0;
-            for (0..n_rows) |r| {
-                if (params.subsample >= 1.0 or rng.float(f64) < params.subsample) {
-                    row_idxs[n_sub] = r;
-                    n_sub += 1;
+    for (0..params.n_estimators) |round| {
+        // Compute gradients & hessians once for all outputs
+        switch (params.objective) {
+            .regression => {
+                for (0..n_rows) |r| {
+                    grads[r] = preds[r] - y[r];
+                    hess[r] = 1.0;
                 }
-            }
-            if (n_sub == 0) {
-                row_idxs[0] = 0;
-                n_sub = 1;
-            }
-
-            // Subsample features
-            for (0..n_features) |f| feat_order[f] = f;
-            const n_col_sub: usize = if (params.colsample_bytree >= 1.0)
-                n_features
-            else blk: {
-                rng.shuffle(usize, feat_order);
-                break :blk @max(@as(usize, 1), @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(n_features)) * params.colsample_bytree))));
-            };
-
-            var g_root: f64 = 0;
-            var h_root: f64 = 0;
-            for (row_idxs[0..n_sub]) |r| {
-                g_root += grads[r];
-                h_root += hess[r];
-            }
-
-            lc_list.clearRetainingCapacity();
-            rc_list.clearRetainingCapacity();
-            si_list.clearRetainingCapacity();
-            sc_list.clearRetainingCapacity();
-            dl_list.clearRetainingCapacity();
-            queue.clearRetainingCapacity();
-
-            try lc_list.append(allocator, -1);
-            try rc_list.append(allocator, -1);
-            try si_list.append(allocator, 0);
-            try sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(g_root, h_root, params.reg_lambda, params.reg_alpha)));
-            try dl_list.append(allocator, true);
-            try queue.append(allocator, .{ .node_idx = 0, .start = 0, .end = n_sub, .depth = 0, .g_sum = g_root, .h_sum = h_root });
-
-            var qhead: usize = 0;
-            while (qhead < queue.items.len) : (qhead += 1) {
-                const node = queue.items[qhead];
-                if (node.depth >= params.max_depth or node.end - node.start < 2) continue;
-
-                const parent_score = calcScore(node.g_sum, node.h_sum, params.reg_lambda, params.reg_alpha);
-                var best_gain: f64 = 0.0;
-                var best_feat: usize = 0;
-                var best_bin: usize = 0;
-                var best_default_left: bool = true;
-                var best_gl: f64 = 0;
-                var best_hl: f64 = 0;
-                var found = false;
-
-                for (feat_order[0..n_col_sub]) |f| {
-                    const nb = bins[f].n_bins;
-                    if (nb <= 1) continue;
-                    const col_q = qdata[f * n_rows .. (f + 1) * n_rows];
-                    @memset(hist_g[0..nb], 0.0);
-                    @memset(hist_h[0..nb], 0.0);
-                    var nan_g: f64 = 0.0;
-                    var nan_h: f64 = 0.0;
-
-                    for (row_idxs[node.start..node.end]) |r| {
-                        const b = col_q[r];
-                        if (b == FeatureBins.NAN_BIN) {
-                            nan_g += grads[r];
-                            nan_h += hess[r];
-                        } else {
-                            hist_g[b] += grads[r];
-                            hist_h[b] += hess[r];
-                        }
+            },
+            .binary => {
+                for (0..n_rows) |r| {
+                    const p = sigmoid(preds[r]);
+                    grads[r] = p - y[r];
+                    hess[r] = @max(p * (1.0 - p), 1e-16);
+                }
+            },
+            .multiclass => {
+                for (0..n_rows) |r| {
+                    var m: f64 = preds[r];
+                    for (1..n_out) |k| m = @max(m, preds[k * n_rows + r]);
+                    var s: f64 = 0.0;
+                    for (0..n_out) |k| {
+                        const ev = @exp(preds[k * n_rows + r] - m);
+                        probs[k] = ev;
+                        s += ev;
                     }
+                    const inv_s = if (s > 0.0) 1.0 / s else 0.0;
+                    const y_cls: usize = @intFromFloat(@round(y[r]));
+                    for (0..n_out) |k| {
+                        const p = probs[k] * inv_s;
+                        const target: f64 = if (y_cls == k) 1.0 else 0.0;
+                        grads[k * n_rows + r] = p - target;
+                        hess[k * n_rows + r] = @max(2.0 * p * (1.0 - p), 1e-16);
+                    }
+                }
+            },
+        }
 
-                    var gl: f64 = 0.0;
-                    var hl: f64 = 0.0;
-                    for (0..nb - 1) |b| {
-                        gl += hist_g[b];
-                        hl += hist_h[b];
-                        const gr = node.g_sum - gl - nan_g;
-                        const hr = node.h_sum - hl - nan_h;
+        if (par_classes) {
+            const Ctx = struct {
+                bins: []const FeatureBins,
+                qdata: []const u16,
+                x: []const f32,
+                y_preds: []f64,
+                grads: []const f64,
+                hess: []const f64,
+                n_rows: usize,
+                n_features: usize,
+                n_out: usize,
+                max_bin: usize,
+                params: TrainParams,
+                round: usize,
+                worker_sc: []TreeScratch,
+                n_workers: usize,
+                tmp_trees: []Tree,
+                err_flag: std.atomic.Value(u8) = .init(0),
 
-                        // Try NaN -> right
-                        if (hl >= params.min_child_weight and (hr + nan_h) >= params.min_child_weight) {
-                            const gain = 0.5 * (calcScore(gl, hl, params.reg_lambda, params.reg_alpha) +
-                                calcScore(gr + nan_g, hr + nan_h, params.reg_lambda, params.reg_alpha) - parent_score) - params.gamma;
-                            if (gain > best_gain) {
-                                best_gain = gain;
-                                best_feat = f;
-                                best_bin = b;
-                                best_default_left = false;
-                                best_gl = gl;
-                                best_hl = hl;
-                                found = true;
-                            }
-                        }
-                        // Try NaN -> left
-                        if ((gl + nan_g) >= params.min_child_weight and hr >= params.min_child_weight) {
-                            const gain = 0.5 * (calcScore(gl + nan_g, hl + nan_h, params.reg_lambda, params.reg_alpha) +
-                                calcScore(gr, hr, params.reg_lambda, params.reg_alpha) - parent_score) - params.gamma;
-                            if (gain > best_gain) {
-                                best_gain = gain;
-                                best_feat = f;
-                                best_bin = b;
-                                best_default_left = true;
-                                best_gl = gl + nan_g;
-                                best_hl = hl + nan_h;
-                                found = true;
+                fn body(ctx: *@This(), start: usize, end: usize) void {
+                    for (start..end) |wi| {
+                        const c0 = (wi * ctx.n_out) / ctx.n_workers;
+                        const c1 = ((wi + 1) * ctx.n_out) / ctx.n_workers;
+                        for (c0..c1) |c| {
+                            const seed = ctx.params.seed +% @as(u64, ctx.round) *% 10007 +% @as(u64, c);
+                            const g_col = ctx.grads[c * ctx.n_rows .. (c + 1) * ctx.n_rows];
+                            const h_col = ctx.hess[c * ctx.n_rows .. (c + 1) * ctx.n_rows];
+                            const tree = buildXgbTree(
+                                std.heap.smp_allocator,
+                                ctx.bins,
+                                ctx.qdata,
+                                ctx.n_rows,
+                                ctx.n_features,
+                                ctx.max_bin,
+                                g_col,
+                                h_col,
+                                c,
+                                ctx.params,
+                                seed,
+                                &ctx.worker_sc[wi],
+                                null,
+                            ) catch {
+                                ctx.err_flag.store(1, .release);
+                                return;
+                            };
+                            ctx.tmp_trees[c] = tree;
+                            const p_col = ctx.y_preds[c * ctx.n_rows .. (c + 1) * ctx.n_rows];
+                            for (0..ctx.n_rows) |r| {
+                                p_col[r] += tree.predictRow(ctx.x[r * ctx.n_features .. (r + 1) * ctx.n_features]);
                             }
                         }
                     }
                 }
-
-                if (!found) continue;
-
-                // Partition row_idxs[node.start..node.end] in place using tmp_idxs
-                const col_q = qdata[best_feat * n_rows .. (best_feat + 1) * n_rows];
-                var l_cnt: usize = 0;
-                var r_cnt: usize = 0;
-                const total = node.end - node.start;
-                for (row_idxs[node.start..node.end]) |r| {
-                    const b = col_q[r];
-                    const go_l = if (b == FeatureBins.NAN_BIN) best_default_left else (b <= best_bin);
-                    if (go_l) {
-                        tmp_idxs[l_cnt] = r;
-                        l_cnt += 1;
-                    } else {
-                        tmp_idxs[total - 1 - r_cnt] = r;
-                        r_cnt += 1;
-                    }
-                }
-                if (l_cnt == 0 or r_cnt == 0) continue;
-                @memcpy(row_idxs[node.start .. node.start + total], tmp_idxs[0..total]);
-
-                const left_idx: usize = lc_list.items.len;
-                const right_idx: usize = left_idx + 1;
-                const best_gr = node.g_sum - best_gl;
-                const best_hr = node.h_sum - best_hl;
-
-                lc_list.items[node.node_idx] = @intCast(left_idx);
-                rc_list.items[node.node_idx] = @intCast(right_idx);
-                si_list.items[node.node_idx] = @intCast(best_feat);
-                sc_list.items[node.node_idx] = bins[best_feat].thresholds[best_bin];
-                dl_list.items[node.node_idx] = best_default_left;
-
-                try lc_list.append(allocator, -1);
-                try rc_list.append(allocator, -1);
-                try si_list.append(allocator, 0);
-                try sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(best_gl, best_hl, params.reg_lambda, params.reg_alpha)));
-                try dl_list.append(allocator, true);
-
-                try lc_list.append(allocator, -1);
-                try rc_list.append(allocator, -1);
-                try si_list.append(allocator, 0);
-                try sc_list.append(allocator, @floatCast(params.learning_rate * calcWeight(best_gr, best_hr, params.reg_lambda, params.reg_alpha)));
-                try dl_list.append(allocator, true);
-
-                try queue.append(allocator, .{ .node_idx = left_idx, .start = node.start, .end = node.start + l_cnt, .depth = node.depth + 1, .g_sum = best_gl, .h_sum = best_hl });
-                try queue.append(allocator, .{ .node_idx = right_idx, .start = node.start + l_cnt, .end = node.end, .depth = node.depth + 1, .g_sum = best_gr, .h_sum = best_hr });
-            }
-
-            const tree: Tree = .{
-                .left_children = try allocator.dupe(i32, lc_list.items),
-                .right_children = try allocator.dupe(i32, rc_list.items),
-                .split_indices = try allocator.dupe(u32, si_list.items),
-                .split_conditions = try allocator.dupe(f32, sc_list.items),
-                .default_left = try allocator.dupe(bool, dl_list.items),
-                .class_idx = c,
             };
-            trees[built] = tree;
-            built += 1;
-
-            // Update predictions for ALL rows
-            for (0..n_rows) |r| {
-                const row = x[r * n_features .. (r + 1) * n_features];
-                preds[r * n_out + c] += tree.predictRow(row);
+            var ctx: Ctx = .{
+                .bins = bins,
+                .qdata = qdata,
+                .x = x,
+                .y_preds = preds,
+                .grads = grads,
+                .hess = hess,
+                .n_rows = n_rows,
+                .n_features = n_features,
+                .n_out = n_out,
+                .max_bin = max_bin,
+                .params = params,
+                .round = round,
+                .worker_sc = worker_sc,
+                .n_workers = n_cls_workers,
+                .tmp_trees = tmp_trees,
+            };
+            pool.?.parallelFor(n_cls_workers, 1, &ctx, Ctx.body);
+            if (ctx.err_flag.load(.acquire) != 0) return error.OutOfMemory;
+            for (0..n_out) |c| {
+                const tt = tmp_trees[c];
+                defer tt.deinit(std.heap.smp_allocator);
+                trees[built] = try dupeTree(allocator, tt);
+                built += 1;
+            }
+        } else {
+            for (0..n_out) |c| {
+                const seed = params.seed +% @as(u64, round) *% 10007 +% @as(u64, c);
+                const g_col = grads[c * n_rows .. (c + 1) * n_rows];
+                const h_col = hess[c * n_rows .. (c + 1) * n_rows];
+                const tree = try buildXgbTree(
+                    allocator,
+                    bins,
+                    qdata,
+                    n_rows,
+                    n_features,
+                    max_bin,
+                    g_col,
+                    h_col,
+                    c,
+                    params,
+                    seed,
+                    &worker_sc[0],
+                    if (n_out == 1) pool else null,
+                );
+                trees[built] = tree;
+                built += 1;
+                const p_col = preds[c * n_rows .. (c + 1) * n_rows];
+                for (0..n_rows) |r| {
+                    p_col[r] += tree.predictRow(x[r * n_features .. (r + 1) * n_features]);
+                }
             }
         }
     }
@@ -824,7 +1124,7 @@ test "xgboost train and predict regression, binary, multiclass with NaNs" {
         y_mc[r] = if (a < -0.6) 0.0 else if (a > 0.6) 2.0 else 1.0;
     }
 
-    var m_reg = try train(allocator, x, y_reg, n, f, .{ .objective = .regression, .n_estimators = 40, .learning_rate = 0.15, .max_depth = 4 });
+    var m_reg = try train(allocator, x, y_reg, n, f, .{ .objective = .regression, .n_estimators = 40, .learning_rate = 0.15, .max_depth = 4 }, null);
     defer m_reg.deinit();
     const p_reg = try allocator.alloc(f64, n);
     defer allocator.free(p_reg);
@@ -834,7 +1134,7 @@ test "xgboost train and predict regression, binary, multiclass with NaNs" {
     mse /= @as(f64, @floatFromInt(n));
     try std.testing.expect(mse < 1.5);
 
-    var m_bin = try train(allocator, x, y_bin, n, f, .{ .objective = .binary, .n_estimators = 30, .learning_rate = 0.2, .max_depth = 3 });
+    var m_bin = try train(allocator, x, y_bin, n, f, .{ .objective = .binary, .n_estimators = 30, .learning_rate = 0.2, .max_depth = 3 }, null);
     defer m_bin.deinit();
     m_bin.predict(x, n, p_reg);
     var correct: usize = 0;
@@ -844,7 +1144,7 @@ test "xgboost train and predict regression, binary, multiclass with NaNs" {
     }
     try std.testing.expect(correct > 140);
 
-    var m_mc = try train(allocator, x, y_mc, n, f, .{ .objective = .multiclass, .num_class = 3, .n_estimators = 30, .learning_rate = 0.2, .max_depth = 3 });
+    var m_mc = try train(allocator, x, y_mc, n, f, .{ .objective = .multiclass, .num_class = 3, .n_estimators = 30, .learning_rate = 0.2, .max_depth = 3 }, null);
     defer m_mc.deinit();
     const p_mc = try allocator.alloc(f64, n * 3);
     defer allocator.free(p_mc);
