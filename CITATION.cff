@@ -12,6 +12,10 @@ version: "0.2.0"
 date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/N283T/ztab"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25595761"
+    description: "Zenodo archive of all releases; resolves to the latest one"
 keywords:
   - tabular-ml
   - machine-learning
