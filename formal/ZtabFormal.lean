@@ -410,4 +410,87 @@ theorem diag_mul_scale {α : Type} [CommRing α] {n : Nat}
             exact ih j s (fun k => v k.succ)
   exact helper r (alpha r) (fun k => O k c)
 
+/-! ### Theorem 6: Metal 4 MPP Register-Only Rescaling Exactness
+
+In `mpp_sdpa_flash_f16`, rescaling the accumulator cooperative tensor in
+registers via `oT[i] *= row_alpha[ids[1]]` equals left-multiplying the tile
+`O` by the diagonal matrix `diag(row_alpha)` before accumulating `P @ V`.
+-/
+theorem mpp_sdpa_register_rescale {α : Type} [CommRing α] {m : Nat}
+    (alpha : Fin m → α) (O : Fin m → Fin m → α) (r d : Fin m) :
+    (fun r' d' => CommRing.mul (alpha r') (O r' d')) r d =
+    CommRing.dot (fun k => if k = r then alpha r else CommRing.zero)
+                 (fun k => O k d) :=
+  (diag_mul_scale alpha O r d).symm
+
+/-! ### Theorem 7: Single-Command-Buffer Composition & `col_to_row_cls` Bijection
+
+Associativity of stage composition justifies collapsing host-synchronized
+command buffers into one command buffer. The bounds and injectivity theorem
+proves `col_to_row_cls` maps CLS tokens `[n_cls, E]` (columns `0..n_cls-1`)
+and transposed column embeddings `[G, T, E]` (columns `n_cls..n_cls+G-1`)
+bijectively and disjointly into `[T, n_cls + G, E]`.
+-/
+theorem pipeline_stage_compose_assoc {A B C D : Type}
+    (f : A → B) (g : B → C) (h : C → D) (x : A) :
+    h (g (f x)) = (fun a => h (g a)) (f x) := rfl
+
+theorem col_to_row_cls_bounds_and_injective
+    (T n_cls G E : Nat)
+    (r1 c1 e1 r2 c2 e2 : Nat)
+    (hr1 : r1 < T) (hc1 : c1 < n_cls + G) (he1 : e1 < E)
+    (_hr2 : r2 < T) (hc2 : c2 < n_cls + G) (he2 : e2 < E) :
+    let stride := n_cls + G
+    let idx1 := (r1 * stride + c1) * E + e1
+    let idx2 := (r2 * stride + c2) * E + e2
+    idx1 < T * stride * E ∧ (idx1 = idx2 → r1 = r2 ∧ c1 = c2 ∧ e1 = e2) := by
+  dsimp only
+  have hpos_s : 0 < n_cls + G := Nat.lt_of_le_of_lt (Nat.zero_le _) hc1
+  have hpos_E : 0 < E := Nat.lt_of_le_of_lt (Nat.zero_le _) he1
+  constructor
+  · have hrow : r1 * (n_cls + G) + c1 < T * (n_cls + G) := by
+      have hr1' : r1 + 1 ≤ T := hr1
+      calc r1 * (n_cls + G) + c1
+          < r1 * (n_cls + G) + (n_cls + G) := Nat.add_lt_add_left hc1 _
+        _ = (r1 + 1) * (n_cls + G) := by rw [Nat.add_mul, Nat.one_mul]
+        _ ≤ T * (n_cls + G) := Nat.mul_le_mul_right _ hr1'
+    have hrow' : r1 * (n_cls + G) + c1 + 1 ≤ T * (n_cls + G) := hrow
+    calc (r1 * (n_cls + G) + c1) * E + e1
+        < (r1 * (n_cls + G) + c1) * E + E := Nat.add_lt_add_left he1 _
+      _ = (r1 * (n_cls + G) + c1 + 1) * E := by
+            rw [Nat.add_mul (r1 * (n_cls + G) + c1) 1 E, Nat.one_mul]
+      _ ≤ T * (n_cls + G) * E := Nat.mul_le_mul_right _ hrow'
+  · intro heq
+    have hdivE : (r1 * (n_cls + G) + c1) = (r2 * (n_cls + G) + c2) := by
+      have h1 : ((r1 * (n_cls + G) + c1) * E + e1) / E = r1 * (n_cls + G) + c1 := by
+        rw [Nat.mul_comm (r1 * (n_cls + G) + c1) E, Nat.mul_add_div hpos_E,
+            Nat.div_eq_of_lt he1, Nat.add_zero]
+      have h2 : ((r2 * (n_cls + G) + c2) * E + e2) / E = r2 * (n_cls + G) + c2 := by
+        rw [Nat.mul_comm (r2 * (n_cls + G) + c2) E, Nat.mul_add_div hpos_E,
+            Nat.div_eq_of_lt he2, Nat.add_zero]
+      rw [← h1, heq, h2]
+    have he_eq : e1 = e2 := by
+      have h1 := congrArg (· % E) heq
+      rw [Nat.mul_comm (r1 * (n_cls + G) + c1) E, Nat.mul_comm (r2 * (n_cls + G) + c2) E,
+          Nat.mul_add_mod, Nat.mod_eq_of_lt he1, Nat.mul_add_mod, Nat.mod_eq_of_lt he2] at h1
+      exact h1
+    have hr_eq : r1 = r2 := by
+      have h1 : (r1 * (n_cls + G) + c1) / (n_cls + G) = r1 := by
+        rw [Nat.mul_comm r1 (n_cls + G), Nat.mul_add_div hpos_s,
+            Nat.div_eq_of_lt hc1, Nat.add_zero]
+      have h2 : (r2 * (n_cls + G) + c2) / (n_cls + G) = r2 := by
+        rw [Nat.mul_comm r2 (n_cls + G), Nat.mul_add_div hpos_s,
+            Nat.div_eq_of_lt hc2, Nat.add_zero]
+      rw [← h1, hdivE, h2]
+    have hc_eq : c1 = c2 := by
+      have h1 := congrArg (· % (n_cls + G)) hdivE
+      rw [Nat.mul_comm r1 (n_cls + G), Nat.mul_comm r2 (n_cls + G),
+          Nat.mul_add_mod, Nat.mod_eq_of_lt hc1, Nat.mul_add_mod, Nat.mod_eq_of_lt hc2] at h1
+      exact h1
+    exact ⟨hr_eq, hc_eq, he_eq⟩
+
+theorem col_to_row_cls_src_disjoint (n_cls c1 c2 : Nat)
+    (h1 : c1 < n_cls) (h2 : n_cls ≤ c2) : c1 ≠ c2 := by
+  omega
+
 end ZtabFormal

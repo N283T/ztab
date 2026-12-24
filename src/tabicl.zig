@@ -374,143 +374,93 @@ pub const Model = struct {
         const col_emb = try eng.allocF32Uninit(G * T * E, diag);
         defer col_emb.deinit();
         try eng.linear(grouped_buf, self.col_in_linear, col_emb, G * T, false, diag);
-        try eng.sync(diag);
 
-        // Add target-aware embedding to train rows [0..n_train] of every group
-        {
-            const ce = col_emb.slice(f32);
-            const y_emb_row = try self.allocator.alloc(f32, n_train * E);
-            defer self.allocator.free(y_emb_row);
-            self.computeYEmb(self.col_y_w, self.col_y_b, E, y_train[0..n_train], y_emb_row);
-            for (0..G) |g| {
-                for (0..n_train) |r| {
-                    const off = (g * T + r) * E;
-                    const yoff = r * E;
-                    for (0..E) |e| ce[off + e] += y_emb_row[yoff + e];
-                }
-            }
+        // Precompute target-aware embeddings for Column & ICL stages on CPU (zero mid-forward sync!)
+        const col_y_buf = try eng.allocF32Uninit(n_train * E, diag);
+        defer col_y_buf.deinit();
+        self.computeYEmb(self.col_y_w, self.col_y_b, E, y_train[0..n_train], col_y_buf.slice(f32)[0 .. n_train * E]);
+        try eng.addColYEmb(col_emb, col_y_buf, G, T, n_train, E, diag);
+
+        const icl_y_buf = try eng.allocF32Uninit(n_train * D_icl, diag);
+        defer icl_y_buf.deinit();
+        self.computeYEmb(self.icl_y_w, self.icl_y_b, D_icl, y_train[0..n_train], icl_y_buf.slice(f32)[0 .. n_train * D_icl]);
+
+        // Stage 1: ColumnEmbedding (3 ISAB blocks, B=G, seq=T, dim=E) — single command buffer!
+        const num_inds = self.cfg.col_num_inds;
+        const col_scratch = try MhaScratch.init(eng, G, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.col_nhead, E * self.cfg.ff_factor, false, diag);
+        defer col_scratch.deinit();
+        col_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
+        const ind_buf = try eng.allocF32Uninit(G * num_inds * E, diag);
+        defer ind_buf.deinit();
+        const hidden_buf = try eng.allocF32Uninit(G * num_inds * E, diag);
+        defer hidden_buf.deinit();
+        const src_train = try eng.allocF32Uninit(G * n_train * E, diag);
+        defer src_train.deinit();
+
+        for (self.col_blocks) |blk| {
+            try eng.broadcastRows(blk.ind_vectors, ind_buf, G, num_inds, E, diag);
+            try eng.slice3dPrefix(col_emb, src_train, G, T, n_train, E, diag);
+            // attn1: Q = ind_buf [G, num_inds, E], KV = src_train [G, n_train, E] -> hidden_buf [G, num_inds, E]
+            try runMhaBlock(
+                eng,
+                blk.attn1,
+                ind_buf,
+                src_train,
+                hidden_buf,
+                G,
+                num_inds,
+                n_train,
+                E,
+                self.cfg.col_nhead,
+                false,
+                0,
+                false,
+                0,
+                &col_scratch,
+                diag,
+            );
+            // attn2: Q = col_emb [G, T, E], KV = hidden_buf [G, num_inds, E] -> col_emb [G, T, E]
+            try runMhaBlock(
+                eng,
+                blk.attn2,
+                col_emb,
+                hidden_buf,
+                col_emb,
+                G,
+                T,
+                num_inds,
+                E,
+                self.cfg.col_nhead,
+                false,
+                0,
+                false,
+                0,
+                &col_scratch,
+                diag,
+            );
         }
 
-        // Run 3 ISAB blocks over batch=G, seq=T (attn1: ind[128] -> src[:n_train]; attn2: src[T] -> hidden[128])
-        {
-            const num_inds = self.cfg.col_num_inds;
-            const col_scratch = try MhaScratch.init(eng, G, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.col_nhead, E * self.cfg.ff_factor, false, diag);
-            defer col_scratch.deinit();
-            col_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
-            const ind_buf = try eng.allocF32Uninit(G * num_inds * E, diag);
-            defer ind_buf.deinit();
-            const hidden_buf = try eng.allocF32Uninit(G * num_inds * E, diag);
-            defer hidden_buf.deinit();
-            const src_train = try eng.allocF32Uninit(G * n_train * E, diag);
-            defer src_train.deinit();
-
-            for (self.col_blocks) |blk| {
-                try eng.broadcastRows(blk.ind_vectors, ind_buf, G, num_inds, E, diag);
-                try eng.slice3dPrefix(col_emb, src_train, G, T, n_train, E, diag);
-                // attn1: Q = ind_buf [G, num_inds, E], KV = src_train [G, n_train, E] -> hidden_buf [G, num_inds, E]
-                try runMhaBlock(
-                    eng,
-                    blk.attn1,
-                    ind_buf,
-                    src_train,
-                    hidden_buf,
-                    G,
-                    num_inds,
-                    n_train,
-                    E,
-                    self.cfg.col_nhead,
-                    false,
-                    0,
-                    false,
-                    0,
-                    &col_scratch,
-                    diag,
-                );
-                // attn2: Q = col_emb [G, T, E], KV = hidden_buf [G, num_inds, E] -> col_emb [G, T, E]
-                try runMhaBlock(
-                    eng,
-                    blk.attn2,
-                    col_emb,
-                    hidden_buf,
-                    col_emb,
-                    G,
-                    T,
-                    num_inds,
-                    E,
-                    self.cfg.col_nhead,
-                    false,
-                    0,
-                    false,
-                    0,
-                    &col_scratch,
-                    diag,
-                );
-            }
-            try eng.sync(diag);
-        }
-
-        // ====================================================================
-        // Stage 2: RowInteraction (B = T rows, seq_len = n_cls + G, dim = E)
-        // ====================================================================
+        // Stage 2: RowInteraction (B = T rows, seq_len = n_cls + G, dim = E) — zero sync!
         const L_row = n_cls + G;
         const row_in = try eng.allocF32Uninit(T * L_row * E, diag);
         defer row_in.deinit();
-        {
-            const cls_src = self.row_cls_tokens.slice(f32)[0 .. n_cls * E];
-            const ce = col_emb.slice(f32);
-            const rd = row_in.slice(f32);
-            for (0..T) |r| {
-                const rbase = r * L_row * E;
-                @memcpy(rd[rbase .. rbase + n_cls * E], cls_src);
-                for (0..G) |g| {
-                    const src_off = (g * T + r) * E;
-                    const dst_off = rbase + (n_cls + g) * E;
-                    @memcpy(rd[dst_off .. dst_off + E], ce[src_off .. src_off + E]);
-                }
-            }
-        }
+        try eng.colToRowCls(col_emb, self.row_cls_tokens, row_in, G, T, n_cls, E, diag);
 
         const row_repr = try eng.allocF32Uninit(T * D_icl, diag);
         defer row_repr.deinit();
-        {
-            const row_scratch = try MhaScratch.init(eng, T, L_row, L_row, 0, E, self.cfg.row_nhead, E * self.cfg.ff_factor, true, diag);
-            defer row_scratch.deinit();
+        const row_scratch = try MhaScratch.init(eng, T, L_row, L_row, 0, E, self.cfg.row_nhead, E * self.cfg.ff_factor, true, diag);
+        defer row_scratch.deinit();
 
-            // Blocks 0..row_num_blocks-2: full self-attention with RoPE
-            for (self.row_blocks[0 .. self.cfg.row_num_blocks - 1]) |blk| {
-                try runMhaBlock(
-                    eng,
-                    blk,
-                    row_in,
-                    null,
-                    row_in,
-                    T,
-                    L_row,
-                    L_row,
-                    E,
-                    self.cfg.row_nhead,
-                    true,
-                    self.cfg.row_rope_base,
-                    self.cfg.row_rope_interleaved,
-                    0,
-                    &row_scratch,
-                    diag,
-                );
-            }
-
-            // Last block: Q = CLS tokens [T, n_cls, E], KV = full row_in [T, L_row, E] with RoPE!
-            const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
-            defer cls_q.deinit();
-            try eng.slice3dPrefix(row_in, cls_q, T, L_row, n_cls, E, diag);
-            const last_blk = self.row_blocks[self.cfg.row_num_blocks - 1];
+        // Blocks 0..row_num_blocks-2: full self-attention with RoPE
+        for (self.row_blocks[0 .. self.cfg.row_num_blocks - 1]) |blk| {
             try runMhaBlock(
                 eng,
-                last_blk,
-                cls_q,
+                blk,
                 row_in,
-                cls_q,
+                null,
+                row_in,
                 T,
-                n_cls,
+                L_row,
                 L_row,
                 E,
                 self.cfg.row_nhead,
@@ -521,47 +471,59 @@ pub const Model = struct {
                 &row_scratch,
                 diag,
             );
-            // out_ln on each of the T * n_cls tokens -> flattened [T, n_cls * E] == row_repr!
-            try eng.layerNorm(cls_q, self.row_out_ln.w, self.row_out_ln.b, row_repr, T * n_cls, E, 1e-5, diag);
-            try eng.sync(diag);
         }
 
-        // ====================================================================
-        // Stage 3: ICLearning (B = 1, seq_len = T, dim = D_icl = 512)
-        // ====================================================================
-        {
-            const rr = row_repr.slice(f32);
-            const y_emb_icl = try self.allocator.alloc(f32, n_train * D_icl);
-            defer self.allocator.free(y_emb_icl);
-            self.computeYEmb(self.icl_y_w, self.icl_y_b, D_icl, y_train[0..n_train], y_emb_icl);
-            for (0..n_train * D_icl) |i| rr[i] += y_emb_icl[i];
-        }
+        // Last block: Q = CLS tokens [T, n_cls, E], KV = full row_in [T, L_row, E] with RoPE!
+        const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
+        defer cls_q.deinit();
+        try eng.slice3dPrefix(row_in, cls_q, T, L_row, n_cls, E, diag);
+        const last_blk = self.row_blocks[self.cfg.row_num_blocks - 1];
+        try runMhaBlock(
+            eng,
+            last_blk,
+            cls_q,
+            row_in,
+            cls_q,
+            T,
+            n_cls,
+            L_row,
+            E,
+            self.cfg.row_nhead,
+            true,
+            self.cfg.row_rope_base,
+            self.cfg.row_rope_interleaved,
+            0,
+            &row_scratch,
+            diag,
+        );
+        // out_ln on each of the T * n_cls tokens -> flattened [T, n_cls * E] == row_repr!
+        try eng.layerNorm(cls_q, self.row_out_ln.w, self.row_out_ln.b, row_repr, T * n_cls, E, 1e-5, diag);
 
-        {
-            const icl_scratch = try MhaScratch.init(eng, 1, T, T, T, D_icl, self.cfg.icl_nhead, D_icl * self.cfg.ff_factor, false, diag);
-            defer icl_scratch.deinit();
-            icl_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
-            for (self.icl_blocks) |blk| {
-                try runMhaBlock(
-                    eng,
-                    blk,
-                    row_repr,
-                    null,
-                    row_repr,
-                    1,
-                    T,
-                    n_train,
-                    D_icl,
-                    self.cfg.icl_nhead,
-                    false,
-                    0,
-                    false,
-                    n_train,
-                    &icl_scratch,
-                    diag,
-                );
-            }
-            try eng.sync(diag);
+        // Stage 3: ICLearning (B = 1, seq_len = T, dim = D_icl = 512) — zero sync!
+        try eng.addScaled(row_repr, icl_y_buf, n_train * D_icl, 1.0, diag);
+
+        const icl_scratch = try MhaScratch.init(eng, 1, T, T, T, D_icl, self.cfg.icl_nhead, D_icl * self.cfg.ff_factor, false, diag);
+        defer icl_scratch.deinit();
+        icl_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
+        for (self.icl_blocks) |blk| {
+            try runMhaBlock(
+                eng,
+                blk,
+                row_repr,
+                null,
+                row_repr,
+                1,
+                T,
+                n_train,
+                D_icl,
+                self.cfg.icl_nhead,
+                false,
+                0,
+                false,
+                n_train,
+                &icl_scratch,
+                diag,
+            );
         }
 
         // Final LN + 2-layer GELU MLP decoder on test rows [n_train..T]
@@ -769,7 +731,7 @@ const MhaScratch = struct {
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
-            .attn_out = try eng.allocF32Uninit(q_n, diag),
+            .attn_out = try eng.allocActUninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
             .ff_norm = try eng.allocActUninit(q_n, diag),
             .ff_hid = try eng.allocActUninit(B * max_lq * d_ff, diag),
@@ -862,10 +824,10 @@ fn runMhaBlock(
 
     // 5. Batched SDPA
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
+    try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
     // 6. Output projection + fused residual add + pre-norm2
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
+    try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }

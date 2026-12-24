@@ -889,6 +889,74 @@ kernel void sdpa_batched(
     }
 }
 
+kernel void sdpa_batched_f16out(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device half *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint q_idx = tg.x;
+    const uint hq = tg.y;
+    const uint b = tg.z;
+    if (q_idx >= p.Lq || hq >= p.Hq || b >= p.B) return;
+
+    const uint gqa_ratio = p.Hq / p.Hkv;
+    const uint hkv = hq / gqa_ratio;
+    const uint k_end = (p.k_limit > 0u && p.k_limit < p.Lk) ? p.k_limit : p.Lk;
+
+    device const float *q_ptr = Q + (((ulong)b * p.Lq + q_idx) * p.Hq + hq) * p.D;
+    device half *o_ptr = O + (((ulong)b * p.Lq + q_idx) * p.Hq + hq) * p.D;
+
+    float q_reg[8];
+    float o_reg[8];
+    uint n_reg = 0;
+    for (uint d = lane; d < p.D; d += 32) {
+        q_reg[n_reg] = q_ptr[d] * p.scale;
+        o_reg[n_reg] = 0.0f;
+        n_reg++;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    const ulong kv_batch_base = (ulong)b * p.Lk * p.Hkv * p.D + (ulong)hkv * p.D;
+    const ulong kv_stride = (ulong)p.Hkv * p.D;
+
+    for (uint k = 0; k < k_end; k++) {
+        device const float *k_ptr = K + kv_batch_base + (ulong)k * kv_stride;
+        float dot = 0.0f;
+        uint r = 0;
+        for (uint d = lane; d < p.D; d += 32) {
+            dot += q_reg[r] * k_ptr[d];
+            r++;
+        }
+        dot = simd_sum(dot);
+
+        float m_new = max(m, dot);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        float beta = exp(dot - m_new);
+        l = l * alpha + beta;
+
+        device const float *v_ptr = V + kv_batch_base + (ulong)k * kv_stride;
+        r = 0;
+        for (uint d = lane; d < p.D; d += 32) {
+            o_reg[r] = o_reg[r] * alpha + beta * v_ptr[d];
+            r++;
+        }
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    uint r = 0;
+    for (uint d = lane; d < p.D; d += 32) {
+        o_ptr[d] = half(o_reg[r] * inv_l);
+        r++;
+    }
+}
+
 // ============================================================================
 // 7. Zero-sync layout helpers: transpose [R, C, E] <-> [C, R, E] & slice KV heads
 // ============================================================================
@@ -938,12 +1006,12 @@ kernel void slice_kv_heads(
 //    Grid: (ceil(Lq / 32), Hq, B), Threadgroup: 128 threads (4 simdgroups)
 // ============================================================================
 
-template <uint D, uint BN, typename ST, typename MMA_T>
+template <uint D, uint BN, typename ST, typename MMA_T, typename OutT = float>
 inline void sdpa_flash_impl(
     device const float *Q,
     device const float *K,
     device const float *V,
-    device float *O,
+    device OutT *O,
     constant SdpaParams &p,
     threadgroup ST *KV,
     threadgroup float *Ss,
@@ -1139,14 +1207,14 @@ inline void sdpa_flash_impl(
 
     const uint gq = q0 + sg * 8 + lr;
     const float inv_l = (gq < p.Lq && row_l[sg * 8 + lr] > 0.0f) ? (1.0f / row_l[sg * 8 + lr]) : 0.0f;
-    device float *o_ptr = O + q_batch_base + (ulong)gq * q_stride;
+    device OutT *o_ptr = O + q_batch_base + (ulong)gq * q_stride;
     UNROLL for (uint d = 0; d < NT; d++) {
         simdgroup_store(o_frag[d], Ot_sg, 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (gq < p.Lq) {
             const uint c0 = d * 8 + lc * 2;
-            o_ptr[c0] = Ot_sg[lr * 8 + lc * 2] * inv_l;
-            o_ptr[c0 + 1] = Ot_sg[lr * 8 + lc * 2 + 1] * inv_l;
+            o_ptr[c0] = OutT(Ot_sg[lr * 8 + lc * 2] * inv_l);
+            o_ptr[c0 + 1] = OutT(Ot_sg[lr * 8 + lc * 2 + 1] * inv_l);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1262,6 +1330,62 @@ kernel void sdpa_flash_f16_d128(
     threadgroup float alpha_mat[4 * 64], O_tile[4 * 64];
     threadgroup float rm[32], rl[32];
     sdpa_flash_impl<128, 32, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), alpha_mat, O_tile, rm, rl, tg, tid, sg, lane);
+}
+
+kernel void sdpa_flash_f16_out16_d16(
+    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]], device half *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half KV[32 * 20];
+    threadgroup float Ss[4 * 8 * 32];
+    threadgroup float alpha_mat[4 * 64], O_tile[4 * 64];
+    threadgroup float rm[32], rl[32];
+    sdpa_flash_impl<16, 32, half, simdgroup_half8x8, half>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), alpha_mat, O_tile, rm, rl, tg, tid, sg, lane);
+}
+
+kernel void sdpa_flash_f16_out16_d32(
+    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]], device half *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half KV[32 * 36];
+    threadgroup float Ss[4 * 8 * 32];
+    threadgroup float alpha_mat[4 * 64], O_tile[4 * 64];
+    threadgroup float rm[32], rl[32];
+    sdpa_flash_impl<32, 32, half, simdgroup_half8x8, half>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), alpha_mat, O_tile, rm, rl, tg, tid, sg, lane);
+}
+
+kernel void sdpa_flash_f16_out16_d64(
+    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]], device half *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half KV[32 * 68];
+    threadgroup float Ss[4 * 8 * 32];
+    threadgroup float alpha_mat[4 * 64], O_tile[4 * 64];
+    threadgroup float rm[32], rl[32];
+    sdpa_flash_impl<64, 32, half, simdgroup_half8x8, half>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), alpha_mat, O_tile, rm, rl, tg, tid, sg, lane);
+}
+
+kernel void sdpa_flash_f16_out16_d128(
+    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]], device half *O [[buffer(3)]],
+    constant SdpaParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half KV[32 * 132];
+    threadgroup float Ss[4 * 8 * 32];
+    threadgroup float alpha_mat[4 * 64], O_tile[4 * 64];
+    threadgroup float rm[32], rl[32];
+    sdpa_flash_impl<128, 32, half, simdgroup_half8x8, half>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), alpha_mat, O_tile, rm, rl, tg, tid, sg, lane);
 }
 
 // ============================================================================
@@ -1661,4 +1785,127 @@ kernel void swiglu_split_mul_f16(
     const float g = float(gv[base + j]);
     const float v = float(gv[base + p.d_ff + j]);
     out[i] = half((g / (1.0f + exp(-g))) * v);
+}
+
+// ============================================================================
+// 10. Phase 5: FP16 Layout Kernels & Zero-Sync Single-CB Assembly Helpers
+// ============================================================================
+
+kernel void slice_3d_prefix_f16(
+    device const half *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant Slice3dParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.B * p.L_dst * p.D;
+    if (i >= total) return;
+    const uint d = i % p.D;
+    const uint bl = i / p.D;
+    const uint l = bl % p.L_dst;
+    const uint b = bl / p.L_dst;
+    dst[i] = src[((ulong)b * p.L_src + l) * p.D + d];
+}
+
+kernel void concat_3d_tokens_f16(
+    device const half *a [[buffer(0)]],
+    device const half *b [[buffer(1)]],
+    device half *dst [[buffer(2)]],
+    constant Concat3dParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint Lab = p.La + p.Lb;
+    const uint total = p.B * Lab * p.D;
+    if (i >= total) return;
+    const uint d = i % p.D;
+    const uint bl = i / p.D;
+    const uint l = bl % Lab;
+    const uint bi = bl / Lab;
+    if (l < p.La) {
+        dst[i] = a[((ulong)bi * p.La + l) * p.D + d];
+    } else {
+        dst[i] = b[((ulong)bi * p.Lb + (l - p.La)) * p.D + d];
+    }
+}
+
+struct AddColYParams { uint G, T, n_train, E; };
+kernel void add_col_y_emb(
+    device float *col_emb [[buffer(0)]],
+    device const float *y_emb [[buffer(1)]],
+    constant AddColYParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.G * p.n_train * p.E;
+    if (i >= total) return;
+    const uint e = i % p.E;
+    const uint gr = i / p.E;
+    const uint r = gr % p.n_train;
+    const uint g = gr / p.n_train;
+    col_emb[((ulong)g * p.T + r) * p.E + e] += y_emb[(ulong)r * p.E + e];
+}
+
+struct ColToRowParams { uint G, T, n_cls, E; };
+kernel void col_to_row_cls(
+    device const float *col_emb [[buffer(0)]],
+    device const float *cls_tokens [[buffer(1)]],
+    device float *row_in [[buffer(2)]],
+    constant ColToRowParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint L_row = p.n_cls + p.G;
+    const uint total = p.T * L_row * p.E;
+    if (i >= total) return;
+    const uint e = i % p.E;
+    const uint rc = i / p.E;
+    const uint c = rc % L_row;
+    const uint r = rc / L_row;
+    if (c < p.n_cls) {
+        row_in[i] = cls_tokens[(ulong)c * p.E + e];
+    } else {
+        const uint g = c - p.n_cls;
+        row_in[i] = col_emb[((ulong)g * p.T + r) * p.E + e];
+    }
+}
+
+struct TabPfnV26AssembleParams { uint T_think, Ri, G, E; };
+kernel void assemble_tabpfn_v26(
+    device const float *thinking [[buffer(0)]],
+    device const float *feat_emb [[buffer(1)]],
+    device const float *col_pos [[buffer(2)]],
+    device const float *y_emb [[buffer(3)]],
+    device float *x_rce [[buffer(4)]],
+    constant TabPfnV26AssembleParams &p [[buffer(5)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint C_tot = p.G + 1u;
+    const uint R = p.T_think + p.Ri;
+    const uint total = R * C_tot * p.E;
+    if (i >= total) return;
+    const uint e = i % p.E;
+    const uint rc = i / p.E;
+    const uint c = rc % C_tot;
+    const uint r = rc / C_tot;
+    if (r < p.T_think) {
+        x_rce[i] = thinking[(ulong)r * p.E + e];
+    } else {
+        const uint ri = r - p.T_think;
+        if (c < p.G) {
+            x_rce[i] = feat_emb[((ulong)ri * p.G + c) * p.E + e] + col_pos[(ulong)c * p.E + e];
+        } else {
+            x_rce[i] = y_emb[(ulong)ri * p.E + e];
+        }
+    }
+}
+
+struct ExtractColParams { uint r_off, n_rows, C_tot, col_idx, E; };
+kernel void extract_col_slice(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant ExtractColParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.n_rows * p.E;
+    if (i >= total) return;
+    const uint e = i % p.E;
+    const uint r = i / p.E;
+    dst[i] = src[((ulong)(p.r_off + r) * p.C_tot + p.col_idx) * p.E + e];
 }

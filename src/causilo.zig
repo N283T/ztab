@@ -417,201 +417,197 @@ pub const Model = struct {
             }.run);
         }
 
-        // 2. FeatureEmbedding -> features [R, C, W] (parallel host encode + GPU GEMM + causiloEmbPost, zero extra sync!)
+        // 2. FeatureEmbedding -> features [R, C, W] (single command buffer, zero mid-forward sync!)
         const feat_buf = try eng.allocF32Uninit(R * C * W, diag);
         defer feat_buf.deinit();
         const rows_buf = try eng.allocF32Uninit(R * pred_W, diag);
         defer rows_buf.deinit();
-        {
-            const enc_buf = try eng.allocF32Uninit(R * C * ENCODED_DIM, diag);
-            defer enc_buf.deinit();
-            const nan_mask_buf = try eng.allocF32Uninit(R * C, diag);
-            defer nan_mask_buf.deinit();
-            const y_emb_buf = try eng.allocF32Uninit(@max(n_train, 1) * W, diag);
-            defer y_emb_buf.deinit();
-            if (n_train > 0) {
-                self.evalTargetEmb(self.emb_target_w, self.emb_target_b, W, y_train[0..n_train], y_emb_buf.slice(f32)[0 .. n_train * W]);
-            }
+        const enc_buf = try eng.allocF32Uninit(R * C * ENCODED_DIM, diag);
+        defer enc_buf.deinit();
+        const nan_mask_buf = try eng.allocF32Uninit(R * C, diag);
+        defer nan_mask_buf.deinit();
+        const y_emb_buf = try eng.allocF32Uninit(@max(n_train, 1) * W, diag);
+        defer y_emb_buf.deinit();
+        if (n_train > 0) {
+            self.evalTargetEmb(self.emb_target_w, self.emb_target_b, W, y_train[0..n_train], y_emb_buf.slice(f32)[0 .. n_train * W]);
+        }
+        const pred_y_buf = try eng.allocF32Uninit(@max(n_train, 1) * pred_W, diag);
+        defer pred_y_buf.deinit();
+        if (n_train > 0) {
+            self.evalTargetEmb(self.pred_target_w, self.pred_target_b, pred_W, y_train[0..n_train], pred_y_buf.slice(f32)[0 .. n_train * pred_W]);
+        }
 
-            const EncCtx = struct {
-                x_all: []const f32,
-                ranks: []const f32,
-                freq: []const f32,
-                rank_freq: []const f32,
-                enc_dst: []f32,
-                nan_dst: []f32,
-                C: usize,
-                two_pi: f32,
-            };
-            eng.pool.parallelFor(R, 8, EncCtx{
-                .x_all = x_all,
-                .ranks = ranks,
-                .freq = self.freq,
-                .rank_freq = self.rank_freq,
-                .enc_dst = enc_buf.slice(f32),
-                .nan_dst = nan_mask_buf.slice(f32),
-                .C = C,
-                .two_pi = two_pi,
-            }, struct {
-                fn run(ctx: EncCtx, r0: usize, r1: usize) void {
-                    for (r0..r1) |r| {
-                        for (0..ctx.C) |c| {
-                            const rc = r * ctx.C + c;
-                            const raw = ctx.x_all[rc];
-                            const is_nan = std.math.isNan(raw);
-                            ctx.nan_dst[rc] = if (is_nan) 1.0 else 0.0;
-                            const val: f32 = if (std.math.isFinite(raw)) raw else 0.0;
-                            const rk = ctx.ranks[rc];
-                            const rk_fin = std.math.isFinite(rk);
-                            const rk_v: f32 = if (rk_fin) rk else 0.0;
-                            const enc = ctx.enc_dst[rc * ENCODED_DIM .. (rc + 1) * ENCODED_DIM];
+        const EncCtx = struct {
+            x_all: []const f32,
+            ranks: []const f32,
+            freq: []const f32,
+            rank_freq: []const f32,
+            enc_dst: []f32,
+            nan_dst: []f32,
+            C: usize,
+            two_pi: f32,
+        };
+        eng.pool.parallelFor(R, 8, EncCtx{
+            .x_all = x_all,
+            .ranks = ranks,
+            .freq = self.freq,
+            .rank_freq = self.rank_freq,
+            .enc_dst = enc_buf.slice(f32),
+            .nan_dst = nan_mask_buf.slice(f32),
+            .C = C,
+            .two_pi = two_pi,
+        }, struct {
+            fn run(ctx: EncCtx, r0: usize, r1: usize) void {
+                for (r0..r1) |r| {
+                    for (0..ctx.C) |c| {
+                        const rc = r * ctx.C + c;
+                        const raw = ctx.x_all[rc];
+                        const is_nan = std.math.isNan(raw);
+                        ctx.nan_dst[rc] = if (is_nan) 1.0 else 0.0;
+                        const val: f32 = if (std.math.isFinite(raw)) raw else 0.0;
+                        const rk = ctx.ranks[rc];
+                        const rk_fin = std.math.isFinite(rk);
+                        const rk_v: f32 = if (rk_fin) rk else 0.0;
+                        const enc = ctx.enc_dst[rc * ENCODED_DIM .. (rc + 1) * ENCODED_DIM];
 
-                            for (0..FOURIER_FREQS) |i| {
-                                if (is_nan) {
-                                    enc[i] = 0.0;
-                                    enc[FOURIER_FREQS + i] = 0.0;
-                                } else {
-                                    const ph = ctx.two_pi * val * ctx.freq[i];
-                                    enc[i] = @sin(ph);
-                                    enc[FOURIER_FREQS + i] = @cos(ph);
-                                }
+                        for (0..FOURIER_FREQS) |i| {
+                            if (is_nan) {
+                                enc[i] = 0.0;
+                                enc[FOURIER_FREQS + i] = 0.0;
+                            } else {
+                                const ph = ctx.two_pi * val * ctx.freq[i];
+                                enc[i] = @sin(ph);
+                                enc[FOURIER_FREQS + i] = @cos(ph);
                             }
-                            enc[2 * FOURIER_FREQS] = val;
-                            const rbase = 2 * FOURIER_FREQS + 1;
-                            for (0..ECDF_FREQS) |i| {
-                                if (!rk_fin) {
-                                    enc[rbase + i] = 0.0;
-                                    enc[rbase + ECDF_FREQS + i] = 0.0;
-                                } else {
-                                    const ph = ctx.two_pi * rk_v * ctx.rank_freq[i];
-                                    enc[rbase + i] = @sin(ph);
-                                    enc[rbase + ECDF_FREQS + i] = @cos(ph);
-                                }
+                        }
+                        enc[2 * FOURIER_FREQS] = val;
+                        const rbase = 2 * FOURIER_FREQS + 1;
+                        for (0..ECDF_FREQS) |i| {
+                            if (!rk_fin) {
+                                enc[rbase + i] = 0.0;
+                                enc[rbase + ECDF_FREQS + i] = 0.0;
+                            } else {
+                                const ph = ctx.two_pi * rk_v * ctx.rank_freq[i];
+                                enc[rbase + i] = @sin(ph);
+                                enc[rbase + ECDF_FREQS + i] = @cos(ph);
                             }
                         }
                     }
                 }
-            }.run);
-
-            try eng.linear(enc_buf, self.emb_proj, feat_buf, R * C, false, diag);
-            try eng.causiloEmbPost(feat_buf, nan_mask_buf, self.emb_missing_gpu, y_emb_buf, R, C, W, n_train, diag);
-
-            // 3. 8 Paired Column + Row Layers (same command buffer, zero extra sync, tight scratch!)
-            const depth = self.cfg.column_depth;
-            const RC = ROW_LATENTS + C;
-            const max_nq_cr = @max(@max(C * M_col, C * R), R * RC);
-            const max_nkv_cr = @max(@max(C * n_train, C * M_col), R * RC);
-            const cr_sc = try CausiloScratch.init(eng, max_nq_cr, max_nkv_cr, W, @max(COL_HEADS, ROW_HEADS), W * 2, diag);
-            defer cr_sc.deinit();
-
-            const col_buf = try eng.allocF32Uninit(C * R * W, diag);
-            defer col_buf.deinit();
-            const col_ctx = try eng.allocF32Uninit(C * n_train * W, diag);
-            defer col_ctx.deinit();
-            const col_lat = try eng.allocF32Uninit(C * M_col * W, diag);
-            defer col_lat.deinit();
-            // Precompute ALL length_gain vectors on CPU upfront -> ZERO GPU syncs inside loop!
-            const lg_col_g = try eng.allocF32Uninit(depth * W, diag);
-            defer lg_col_g.deinit();
-            const lg_row_g = try eng.allocF32Uninit(depth * W, diag);
-            defer lg_row_g.deinit();
-            const lg_row_b = try eng.allocF32Uninit(depth * W, diag);
-            defer lg_row_b.deinit();
-            for (0..depth) |li| {
-                if (self.col_layers[li].gather.attn.scaling) |bs| {
-                    bs.length.evalBoundedGain(n_train, lg_col_g.slice(f32)[li * W .. (li + 1) * W]);
-                }
-                if (self.row_layers[li].gather.scaling) |bs| {
-                    bs.length.evalBoundedGain(RC, lg_row_g.slice(f32)[li * W .. (li + 1) * W]);
-                }
-                if (self.row_layers[li].broadcast.scaling) |bs| {
-                    const b_k = if (li < depth - 1) ROW_LATENTS else RC;
-                    bs.length.evalBoundedGain(b_k, lg_row_b.slice(f32)[li * W .. (li + 1) * W]);
-                }
             }
+        }.run);
 
-            const lat_buf = try eng.allocF32Uninit(R * ROW_LATENTS * W, diag);
-            defer lat_buf.deinit();
-            // Zero-sync broadcast row.latents [4, W] -> [R, 4, W]
-            try eng.broadcastRows(self.row_latents, lat_buf, R, ROW_LATENTS, W, diag);
+        try eng.linear(enc_buf, self.emb_proj, feat_buf, R * C, false, diag);
+        try eng.causiloEmbPost(feat_buf, nan_mask_buf, self.emb_missing_gpu, y_emb_buf, R, C, W, n_train, diag);
 
-            const q_lat_n = try eng.allocF32Uninit(R * ROW_LATENTS * W, diag);
-            defer q_lat_n.deinit();
-            const feat_n = try eng.allocF32Uninit(R * C * W, diag);
-            defer feat_n.deinit();
-            const kv_full = try eng.allocF32Uninit(R * RC * W, diag);
-            defer kv_full.deinit();
-            const combined = try eng.allocF32Uninit(R * RC * W, diag);
-            defer combined.deinit();
-            const q_comb_n = try eng.allocF32Uninit(R * RC * W, diag);
-            defer q_comb_n.deinit();
-            const kv_lat = try eng.allocF32Uninit(R * ROW_LATENTS * W, diag);
-            defer kv_lat.deinit();
-            const row_upd = try eng.allocF32Uninit(R * RC * W, diag);
-            defer row_upd.deinit();
+        // 3. 8 Paired Column + Row Layers (same command buffer, zero sync, FP16 RowLayer!)
+        const depth = self.cfg.column_depth;
+        const RC = ROW_LATENTS + C;
+        const max_nq_cr = @max(@max(C * M_col, C * R), R * RC);
+        const max_nkv_cr = @max(@max(C * n_train, C * M_col), R * RC);
+        const cr_sc = try CausiloScratch.init(eng, max_nq_cr, max_nkv_cr, W, @max(COL_HEADS, ROW_HEADS), W * 2, diag);
+        defer cr_sc.deinit();
 
-            for (0..depth) |li| {
-                const cl = self.col_layers[li];
-                const rl = self.row_layers[li];
-                const g_lg = lg_col_g.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
-                const rg_lg = lg_row_g.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
-                const rb_lg = lg_row_b.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
-
-                // --- Column Layer (ZERO sync!) ---
-                try eng.transposeRce(feat_buf, col_buf, R, C, W, diag);
-                try eng.slice3dPrefix(col_buf, col_ctx, C, R, n_train, W, diag);
-                try eng.broadcastRows(cl.latents, col_lat, C, M_col, W, diag);
-                try runAttnLayer(eng, cl.gather, col_lat, col_ctx, col_lat, C, M_col, n_train, W, COL_HEADS, g_lg, &cr_sc, diag);
-                try runAttnLayer(eng, cl.broadcast, col_buf, col_lat, col_buf, C, R, M_col, W, COL_HEADS, null, &cr_sc, diag);
-                try eng.transposeRce(col_buf, feat_buf, C, R, W, diag);
-
-                // --- Row Layer (ZERO sync!) ---
-                if (li < depth - 1) {
-                    try eng.rmsNorm(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
-                    try eng.rmsNorm(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
-                    try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, false, &cr_sc, diag);
-                    try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
-                    try eng.concat3dTokens(lat_buf, feat_buf, combined, R, ROW_LATENTS, C, W, diag);
-
-                    try eng.rmsNorm(combined, rl.broadcast_norm, q_comb_n, R * RC, W, NORM_EPS, diag);
-                    try eng.slice3dPrefix(q_comb_n, kv_lat, R, RC, ROW_LATENTS, W, diag);
-                    try runCausiloAttn(eng, rl.broadcast, q_comb_n, kv_lat, row_upd, R, RC, ROW_LATENTS, W, ROW_HEADS, rb_lg, false, &cr_sc, diag);
-                    try eng.addScaled(combined, row_upd, R * RC * W, 1.0, diag);
-
-                    try eng.split3dTokens(combined, lat_buf, feat_buf, R, ROW_LATENTS, C, W, diag);
-                    try runSwiGLUResidual(eng, rl.ff_norm, rl.ff, lat_buf, R * ROW_LATENTS, W, &cr_sc, diag);
-                } else {
-                    // Final RowLayer: broadcast FIRST, then gather, then FFN on latents!
-                    try eng.rmsNorm(lat_buf, rl.broadcast_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
-                    try eng.rmsNorm(feat_buf, rl.broadcast_norm, feat_n, R * C, W, NORM_EPS, diag);
-                    try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.broadcast, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rb_lg, false, &cr_sc, diag);
-                    try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
-
-                    try eng.rmsNorm(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
-                    try eng.rmsNorm(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
-                    try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, false, &cr_sc, diag);
-                    try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
-
-                    try runSwiGLUResidual(eng, rl.ff_norm, rl.ff, lat_buf, R * ROW_LATENTS, W, &cr_sc, diag);
-                }
+        const col_buf = try eng.allocF32Uninit(C * R * W, diag);
+        defer col_buf.deinit();
+        const col_ctx = try eng.allocF32Uninit(C * n_train * W, diag);
+        defer col_ctx.deinit();
+        const col_lat = try eng.allocF32Uninit(C * M_col * W, diag);
+        defer col_lat.deinit();
+        // Precompute ALL length_gain vectors on CPU upfront -> ZERO GPU syncs inside loop!
+        const lg_col_g = try eng.allocF32Uninit(depth * W, diag);
+        defer lg_col_g.deinit();
+        const lg_row_g = try eng.allocF32Uninit(depth * W, diag);
+        defer lg_row_g.deinit();
+        const lg_row_b = try eng.allocF32Uninit(depth * W, diag);
+        defer lg_row_b.deinit();
+        for (0..depth) |li| {
+            if (self.col_layers[li].gather.attn.scaling) |bs| {
+                bs.length.evalBoundedGain(n_train, lg_col_g.slice(f32)[li * W .. (li + 1) * W]);
             }
-
-            // Pool latents: RMSNorm(latents, row.output_norm.weight, eps=1e-5) -> [R, 4*W]
-            try eng.rmsNorm(lat_buf, self.row_out_norm, rows_buf, R * ROW_LATENTS, W, NORM_EPS, diag);
-            try eng.sync(diag);
+            if (self.row_layers[li].gather.scaling) |bs| {
+                bs.length.evalBoundedGain(RC, lg_row_g.slice(f32)[li * W .. (li + 1) * W]);
+            }
+            if (self.row_layers[li].broadcast.scaling) |bs| {
+                const b_k = if (li < depth - 1) ROW_LATENTS else RC;
+                bs.length.evalBoundedGain(b_k, lg_row_b.slice(f32)[li * W .. (li + 1) * W]);
+            }
         }
 
-        // 4. PredictionBlock (24 layers, W=1024, H=8, hd=128)
-        {
-            const rb = rows_buf.slice(f32);
-            const y_emb = try self.allocator.alloc(f32, n_train * pred_W);
-            defer self.allocator.free(y_emb);
-            self.evalTargetEmb(self.pred_target_w, self.pred_target_b, pred_W, y_train[0..n_train], y_emb);
-            for (0..n_train * pred_W) |i| rb[i] += y_emb[i];
+        const lat_buf = try eng.allocF32Uninit(R * ROW_LATENTS * W, diag);
+        defer lat_buf.deinit();
+        // Zero-sync broadcast row.latents [4, W] -> [R, 4, W]
+        try eng.broadcastRows(self.row_latents, lat_buf, R, ROW_LATENTS, W, diag);
+
+        const q_lat_n = try eng.allocActUninit(R * ROW_LATENTS * W, diag);
+        defer q_lat_n.deinit();
+        const feat_n = try eng.allocActUninit(R * C * W, diag);
+        defer feat_n.deinit();
+        const kv_full = try eng.allocActUninit(R * RC * W, diag);
+        defer kv_full.deinit();
+        const combined = try eng.allocF32Uninit(R * RC * W, diag);
+        defer combined.deinit();
+        const q_comb_n = try eng.allocActUninit(R * RC * W, diag);
+        defer q_comb_n.deinit();
+        const kv_lat = try eng.allocActUninit(R * ROW_LATENTS * W, diag);
+        defer kv_lat.deinit();
+        const row_upd = try eng.allocF32Uninit(R * RC * W, diag);
+        defer row_upd.deinit();
+
+        for (0..depth) |li| {
+            const cl = self.col_layers[li];
+            const rl = self.row_layers[li];
+            const g_lg = lg_col_g.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
+            const rg_lg = lg_row_g.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
+            const rb_lg = lg_row_b.sub(li * W * @sizeOf(f32), W * @sizeOf(f32));
+
+            // --- Column Layer (ZERO sync!) ---
+            try eng.transposeRce(feat_buf, col_buf, R, C, W, diag);
+            try eng.slice3dPrefix(col_buf, col_ctx, C, R, n_train, W, diag);
+            try eng.broadcastRows(cl.latents, col_lat, C, M_col, W, diag);
+            try runAttnLayer(eng, cl.gather, col_lat, col_ctx, col_lat, C, M_col, n_train, W, COL_HEADS, g_lg, &cr_sc, diag);
+            try runAttnLayer(eng, cl.broadcast, col_buf, col_lat, col_buf, C, R, M_col, W, COL_HEADS, null, &cr_sc, diag);
+            try eng.transposeRce(col_buf, feat_buf, C, R, W, diag);
+
+            // --- Row Layer (ZERO sync, FP16 Act -> half x half MPP!) ---
+            if (li < depth - 1) {
+                try eng.rmsNormAct(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
+                try eng.rmsNormAct(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
+                try eng.concat3dTokensAct(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
+                try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, true, &cr_sc, diag);
+                try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
+                try eng.concat3dTokens(lat_buf, feat_buf, combined, R, ROW_LATENTS, C, W, diag);
+
+                try eng.rmsNormAct(combined, rl.broadcast_norm, q_comb_n, R * RC, W, NORM_EPS, diag);
+                try eng.slice3dPrefixAct(q_comb_n, kv_lat, R, RC, ROW_LATENTS, W, diag);
+                try runCausiloAttn(eng, rl.broadcast, q_comb_n, kv_lat, row_upd, R, RC, ROW_LATENTS, W, ROW_HEADS, rb_lg, true, &cr_sc, diag);
+                try eng.addScaled(combined, row_upd, R * RC * W, 1.0, diag);
+
+                try eng.split3dTokens(combined, lat_buf, feat_buf, R, ROW_LATENTS, C, W, diag);
+                try runSwiGLUResidual(eng, rl.ff_norm, rl.ff, lat_buf, R * ROW_LATENTS, W, &cr_sc, diag);
+            } else {
+                // Final RowLayer: broadcast FIRST, then gather, then FFN on latents!
+                try eng.rmsNormAct(lat_buf, rl.broadcast_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
+                try eng.rmsNormAct(feat_buf, rl.broadcast_norm, feat_n, R * C, W, NORM_EPS, diag);
+                try eng.concat3dTokensAct(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
+                try runCausiloAttn(eng, rl.broadcast, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rb_lg, true, &cr_sc, diag);
+                try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
+
+                try eng.rmsNormAct(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
+                try eng.rmsNormAct(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
+                try eng.concat3dTokensAct(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
+                try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, true, &cr_sc, diag);
+                try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
+
+                try runSwiGLUResidual(eng, rl.ff_norm, rl.ff, lat_buf, R * ROW_LATENTS, W, &cr_sc, diag);
+            }
         }
+
+        // Pool latents: RMSNorm(latents, row.output_norm.weight, eps=1e-5) -> [R, 4*W]
+        try eng.rmsNorm(lat_buf, self.row_out_norm, rows_buf, R * ROW_LATENTS, W, NORM_EPS, diag);
+
+        // 4. PredictionBlock (24 layers, W=1024, H=8, hd=128) — zero mid-forward sync!
+        try eng.addScaled(rows_buf, pred_y_buf, n_train * pred_W, 1.0, diag);
 
         const out_dim = self.outDim();
         const result = try self.allocator.alloc(f32, n_test * out_dim);
@@ -814,7 +810,7 @@ const CausiloScratch = struct {
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
             .kv_tmp = try eng.allocF32Uninit(2 * kv_n, diag),
-            .attn_out = try eng.allocF32Uninit(q_n, diag),
+            .attn_out = try eng.allocActUninit(q_n, diag),
             .tmp_upd = try eng.allocF32Uninit(q_n, diag),
             .ff_norm = try eng.allocActUninit(q_n, diag),
             .ff_gv = try eng.allocActUninit(max_nq * 2 * d_ff, diag),
@@ -880,8 +876,8 @@ fn runCausiloAttn(
     }
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, H, hd, scale, 0, diag);
-    try eng.linear(sc.attn_out, attn.out_proj, out, nq, false, diag);
+    try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, H, hd, scale, 0, diag);
+    try eng.linearActIn(sc.attn_out, attn.out_proj, out, nq, false, diag);
 }
 
 fn runSwiGLUResidual(

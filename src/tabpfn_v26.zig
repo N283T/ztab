@@ -90,6 +90,7 @@ pub const Model = struct {
     target_b: []f32,
     // Thinking rows [64, 192]
     thinking_rows: []f32,
+    thinking_rows_gpu: metal.Buffer,
     // 24 2D Transformer blocks
     blocks: []Block,
     // Output projection: Linear(192->384) + GELU + Linear(384->out_dim)
@@ -166,6 +167,9 @@ pub const Model = struct {
 
         const thinking_rows = (try store.readF32Alloc(allocator, "add_thinking_rows.row_token_values_TE")).data;
         errdefer allocator.free(thinking_rows);
+        const thinking_rows_gpu = try eng.dev.bufferUninit(thinking_rows.len * @sizeOf(f32), diag);
+        errdefer thinking_rows_gpu.deinit();
+        @memcpy(thinking_rows_gpu.slice(f32)[0..thinking_rows.len], thinking_rows);
 
         const blocks = try allocator.alloc(Block, cfg.nlayers);
         var loaded: usize = 0;
@@ -248,6 +252,7 @@ pub const Model = struct {
             .target_w = target_w,
             .target_b = target_b,
             .thinking_rows = thinking_rows,
+            .thinking_rows_gpu = thinking_rows_gpu,
             .blocks = blocks,
             .out0 = out0,
             .out2 = out2,
@@ -264,6 +269,7 @@ pub const Model = struct {
         self.allocator.free(self.target_w);
         self.allocator.free(self.target_b);
         self.allocator.free(self.thinking_rows);
+        self.thinking_rows_gpu.deinit();
         for (self.blocks) |b| b.deinit();
         self.allocator.free(self.blocks);
         self.out0.deinit();
@@ -408,24 +414,25 @@ pub const Model = struct {
             }
         }
 
-        // Embed feature groups -> [Ri, G, E]
+        // Embed feature groups -> [Ri, G, E] (single command buffer, zero mid-forward sync!)
         const feat_emb = try eng.allocF32Uninit(Ri * G * E, diag);
         defer feat_emb.deinit();
+        var feat_hid_opt: ?metal.Buffer = null;
+        defer if (feat_hid_opt) |fh| fh.deinit();
         if (self.feat_enc2) |enc2| {
             const hid = try eng.allocF32Uninit(Ri * G * self.feat_enc0.w.rows, diag);
-            defer hid.deinit();
+            feat_hid_opt = hid;
             try eng.linearGelu(feat_in, self.feat_enc0, hid, Ri * G, diag);
             try eng.linear(hid, enc2, feat_emb, Ri * G, false, diag);
-            try eng.sync(diag);
         } else {
             try eng.linear(feat_in, self.feat_enc0, feat_emb, Ri * G, false, diag);
-            try eng.sync(diag);
         }
 
-        // Compute column positional embeddings for G groups: pre_col_emb[0..G, 48] @ col_pos_w^T + col_pos_b
-        const col_pos = try self.allocator.alloc(f32, G * E);
-        defer self.allocator.free(col_pos);
+        // Precompute column positional embeddings & target column embeddings on CPU into GPU buffers
+        const col_pos_buf = try eng.allocF32Uninit(G * E, diag);
+        defer col_pos_buf.deinit();
         {
+            const col_pos = col_pos_buf.slice(f32);
             const pdim = self.pre_col_dim;
             for (0..G) |g| {
                 const src_g = self.pre_col_emb[(g % self.pre_col_rows) * pdim .. (g % self.pre_col_rows + 1) * pdim];
@@ -438,10 +445,10 @@ pub const Model = struct {
             }
         }
 
-        // Compute target column embedding [Ri, E]
-        const y_emb = try self.allocator.alloc(f32, Ri * E);
-        defer self.allocator.free(y_emb);
+        const y_emb_buf = try eng.allocF32Uninit(Ri * E, diag);
+        defer y_emb_buf.deinit();
         {
+            const y_emb = y_emb_buf.slice(f32);
             var ysum: f64 = 0.0;
             var ycnt: usize = 0;
             for (0..n_train) |r| {
@@ -463,117 +470,86 @@ pub const Model = struct {
             }
         }
 
-        // Assemble full [R, C_tot, E] tensor with 64 thinking rows prepended!
+        // Assemble full [R, C_tot, E] tensor on GPU with 64 thinking rows prepended!
         const x_rce = try eng.allocF32Uninit(R * C_tot * E, diag);
         defer x_rce.deinit();
-        {
-            const dst = x_rce.slice(f32);
-            const fe = feat_emb.slice(f32);
-            // Thinking rows [0..T_think]: same row_token_values_TE[t] across all C_tot columns
-            for (0..T_think) |t| {
-                const tr_vec = self.thinking_rows[t * E .. (t + 1) * E];
-                for (0..C_tot) |c| {
-                    @memcpy(dst[(t * C_tot + c) * E .. (t * C_tot + c + 1) * E], tr_vec);
-                }
+        try eng.assembleTabPfnV26(self.thinking_rows_gpu, feat_emb, col_pos_buf, y_emb_buf, x_rce, T_think, Ri, G, E, diag);
+
+        // 3. Run 24 Post-RMSNorm 2D Transformer blocks + output projection with 1 SINGLE sync!
+        const n_cells = R * C_tot;
+        const x_cre = try eng.allocF32Uninit(n_cells * E, diag);
+        defer x_cre.deinit();
+        const q_buf = try eng.allocF32Uninit(n_cells * E, diag);
+        defer q_buf.deinit();
+        const k_buf = try eng.allocF32Uninit(n_cells * E, diag);
+        defer k_buf.deinit();
+        const v_buf = try eng.allocF32Uninit(n_cells * E, diag);
+        defer v_buf.deinit();
+        const a_out = try eng.allocActUninit(n_cells * E, diag);
+        defer a_out.deinit();
+        const q_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+        defer q_tr_all.deinit();
+        const k_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+        defer k_tr_all.deinit();
+        const v_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+        defer v_tr_all.deinit();
+        const o_tr_all = try eng.allocActUninit(C_tot * N_eval * E, diag);
+        defer o_tr_all.deinit();
+        const q_te_all = try eng.allocF32Uninit(C_tot * @max(n_test, 1) * E, diag);
+        defer q_te_all.deinit();
+        const o_te_all = try eng.allocActUninit(C_tot * @max(n_test, 1) * E, diag);
+        defer o_te_all.deinit();
+        const k_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
+        defer k_mqa.deinit();
+        const v_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
+        defer v_mqa.deinit();
+        const qkv_buf = try eng.allocF32Uninit(n_cells * 3 * E, diag);
+        defer qkv_buf.deinit();
+        const ff_hid = try eng.allocActUninit(n_cells * (E * 2), diag);
+        defer ff_hid.deinit();
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+        for (self.blocks) |blk| {
+            // (a) Along-row attention between features: B=R, L=C_tot, H=3, D=64 (fused QKV)
+            try eng.linear(x_rce, blk.row_qkv, qkv_buf, n_cells, false, diag);
+            try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
+            try eng.sdpaBatchedActOut(q_buf, k_buf, v_buf, a_out, R, C_tot, C_tot, H, H, D, scale, 0, diag);
+            try eng.linearActIn(a_out, blk.row_o, x_rce, n_cells, true, diag);
+            try eng.rmsNorm(x_rce, blk.ln_mha1, x_rce, n_cells, E, RMS_EPS, diag);
+
+            // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention (fused QKV, fully batched B=C_tot!)
+            try eng.transposeRce(x_rce, x_cre, R, C_tot, E, diag);
+            try eng.linear(x_cre, blk.col_qkv, qkv_buf, n_cells, false, diag);
+            try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
+
+            if (n_test > 0) {
+                try eng.split3dTokens(q_buf, q_tr_all, q_te_all, C_tot, N_eval, n_test, E, diag);
+                try eng.slice3dPrefix(k_buf, k_tr_all, C_tot, R, N_eval, E, diag);
+                try eng.slice3dPrefix(v_buf, v_tr_all, C_tot, R, N_eval, E, diag);
+                try eng.sdpaBatchedActOut(q_tr_all, k_tr_all, v_tr_all, o_tr_all, C_tot, N_eval, N_eval, H, H, D, scale, 0, diag);
+                try eng.sliceKvHeads(k_tr_all, k_mqa, C_tot * N_eval, E, D, diag);
+                try eng.sliceKvHeads(v_tr_all, v_mqa, C_tot * N_eval, E, D, diag);
+                try eng.sdpaBatchedActOut(q_te_all, k_mqa, v_mqa, o_te_all, C_tot, n_test, N_eval, H, 1, D, scale, 0, diag);
+                try eng.concat3dTokensAct(o_tr_all, o_te_all, a_out, C_tot, N_eval, n_test, E, diag);
+            } else {
+                try eng.sdpaBatchedActOut(q_buf, k_buf, v_buf, a_out, C_tot, R, R, H, H, D, scale, 0, diag);
             }
-            // Input rows [T_think..R]
-            for (0..Ri) |r| {
-                const dst_r = T_think + r;
-                for (0..G) |g| {
-                    const out_s = dst[(dst_r * C_tot + g) * E .. (dst_r * C_tot + g + 1) * E];
-                    const in_s = fe[(r * G + g) * E .. (r * G + g + 1) * E];
-                    const cp_s = col_pos[g * E .. (g + 1) * E];
-                    for (0..E) |e| out_s[e] = in_s[e] + cp_s[e];
-                }
-                @memcpy(dst[(dst_r * C_tot + G) * E .. (dst_r * C_tot + G + 1) * E], y_emb[r * E .. (r + 1) * E]);
-            }
+
+            try eng.linearActIn(a_out, blk.col_o, x_cre, n_cells, true, diag);
+            try eng.rmsNorm(x_cre, blk.ln_mha2, x_cre, n_cells, E, RMS_EPS, diag);
+
+            // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & fused FP16 AMP MLP + Post-RMSNorm
+            try eng.transposeRce(x_cre, x_rce, C_tot, R, E, diag);
+            try eng.linearActOutGelu(x_rce, blk.mlp0, ff_hid, n_cells, diag);
+            try eng.linearActIn(ff_hid, blk.mlp2, x_rce, n_cells, true, diag);
+            try eng.rmsNorm(x_rce, blk.ln_mlp, x_rce, n_cells, E, RMS_EPS, diag);
         }
 
-        // 3. Run 24 Post-RMSNorm 2D Transformer blocks with ZERO CPU-GPU syncs!
-        {
-            const n_cells = R * C_tot;
-            const x_cre = try eng.allocF32Uninit(n_cells * E, diag);
-            defer x_cre.deinit();
-            const q_buf = try eng.allocF32Uninit(n_cells * E, diag);
-            defer q_buf.deinit();
-            const k_buf = try eng.allocF32Uninit(n_cells * E, diag);
-            defer k_buf.deinit();
-            const v_buf = try eng.allocF32Uninit(n_cells * E, diag);
-            defer v_buf.deinit();
-            const a_out = try eng.allocF32Uninit(n_cells * E, diag);
-            defer a_out.deinit();
-            const q_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
-            defer q_tr_all.deinit();
-            const k_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
-            defer k_tr_all.deinit();
-            const v_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
-            defer v_tr_all.deinit();
-            const o_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
-            defer o_tr_all.deinit();
-            const q_te_all = try eng.allocF32Uninit(C_tot * @max(n_test, 1) * E, diag);
-            defer q_te_all.deinit();
-            const o_te_all = try eng.allocF32Uninit(C_tot * @max(n_test, 1) * E, diag);
-            defer o_te_all.deinit();
-            const k_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
-            defer k_mqa.deinit();
-            const v_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
-            defer v_mqa.deinit();
-            const qkv_buf = try eng.allocF32Uninit(n_cells * 3 * E, diag);
-            defer qkv_buf.deinit();
-            const ff_hid = try eng.allocActUninit(n_cells * (E * 2), diag);
-            defer ff_hid.deinit();
-
-            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-
-            for (self.blocks) |blk| {
-                // (a) Along-row attention between features: B=R, L=C_tot, H=3, D=64 (fused QKV)
-                try eng.linear(x_rce, blk.row_qkv, qkv_buf, n_cells, false, diag);
-                try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
-                try eng.sdpaBatched(q_buf, k_buf, v_buf, a_out, R, C_tot, C_tot, H, H, D, scale, 0, diag);
-                try eng.linear(a_out, blk.row_o, x_rce, n_cells, true, diag);
-                try eng.rmsNorm(x_rce, blk.ln_mha1, x_rce, n_cells, E, RMS_EPS, diag);
-
-                // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention (fused QKV, fully batched B=C_tot!)
-                try eng.transposeRce(x_rce, x_cre, R, C_tot, E, diag);
-                try eng.linear(x_cre, blk.col_qkv, qkv_buf, n_cells, false, diag);
-                try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
-
-                if (n_test > 0) {
-                    try eng.split3dTokens(q_buf, q_tr_all, q_te_all, C_tot, N_eval, n_test, E, diag);
-                    try eng.slice3dPrefix(k_buf, k_tr_all, C_tot, R, N_eval, E, diag);
-                    try eng.slice3dPrefix(v_buf, v_tr_all, C_tot, R, N_eval, E, diag);
-                    try eng.sdpaBatched(q_tr_all, k_tr_all, v_tr_all, o_tr_all, C_tot, N_eval, N_eval, H, H, D, scale, 0, diag);
-                    try eng.sliceKvHeads(k_tr_all, k_mqa, C_tot * N_eval, E, D, diag);
-                    try eng.sliceKvHeads(v_tr_all, v_mqa, C_tot * N_eval, E, D, diag);
-                    try eng.sdpaBatched(q_te_all, k_mqa, v_mqa, o_te_all, C_tot, n_test, N_eval, H, 1, D, scale, 0, diag);
-                    try eng.concat3dTokens(o_tr_all, o_te_all, a_out, C_tot, N_eval, n_test, E, diag);
-                } else {
-                    try eng.sdpaBatched(q_buf, k_buf, v_buf, a_out, C_tot, R, R, H, H, D, scale, 0, diag);
-                }
-
-                try eng.linear(a_out, blk.col_o, x_cre, n_cells, true, diag);
-                try eng.rmsNorm(x_cre, blk.ln_mha2, x_cre, n_cells, E, RMS_EPS, diag);
-
-                // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & fused FP16 AMP MLP + Post-RMSNorm
-                try eng.transposeRce(x_cre, x_rce, C_tot, R, E, diag);
-                try eng.linearActOutGelu(x_rce, blk.mlp0, ff_hid, n_cells, diag);
-                try eng.linearActIn(ff_hid, blk.mlp2, x_rce, n_cells, true, diag);
-                try eng.rmsNorm(x_rce, blk.ln_mlp, x_rce, n_cells, E, RMS_EPS, diag);
-            }
-            try eng.sync(diag);
-        }
-
-        // 4. Extract target column (col = G) of test rows [N_eval..R] and run output_projection
+        // 4. Extract target column (col = G) of test rows [N_eval..R] on GPU and run output_projection
         const test_y_emb = try eng.allocF32Uninit(n_test * E, diag);
         defer test_y_emb.deinit();
-        {
-            const src = x_rce.slice(f32);
-            const dst = test_y_emb.slice(f32);
-            for (0..n_test) |r| {
-                const row_idx = N_eval + r;
-                @memcpy(dst[r * E .. (r + 1) * E], src[(row_idx * C_tot + G) * E .. (row_idx * C_tot + G + 1) * E]);
-            }
-        }
+        try eng.extractColSlice(x_rce, test_y_emb, N_eval, n_test, C_tot, G, E, diag);
 
         const hid_out = try eng.allocF32Uninit(n_test * (E * 2), diag);
         defer hid_out.deinit();

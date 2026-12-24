@@ -355,197 +355,200 @@ pub const Model = struct {
         defer buf.deinit();
         const row_repr = try eng.allocF32Uninit(R * icl_D, diag);
         defer row_repr.deinit();
-        {
-            var has_cat = false;
-            if (cat_mask_opt) |cm| {
-                for (cm[0..C]) |flag| {
-                    if (flag) {
-                        has_cat = true;
-                        break;
-                    }
+
+        var has_cat = false;
+        if (cat_mask_opt) |cm| {
+            for (cm[0..C]) |flag| {
+                if (flag) {
+                    has_cat = true;
+                    break;
                 }
             }
-
-            const sum_num_buf = try eng.allocF32Uninit(R * C * F2, diag);
-            defer sum_num_buf.deinit();
-            const sum_cat_buf: ?metal.Buffer = if (has_cat) try eng.allocF32Uninit(R * C * F2, diag) else null;
-            defer if (sum_cat_buf) |scb| scb.deinit();
-            const cell_out = try eng.allocF32Uninit(R * C * cell_D, diag);
-            defer cell_out.deinit();
-            const ro_buf = try eng.allocF32Uninit(R * K * cell_D, diag);
-            defer ro_buf.deinit();
-
-            var shifts: [8]usize = undefined;
-            for (0..G) |g| shifts[g] = (@as(usize, 1) << @intCast(g)) - 1;
-
-            const EmbCtx = struct {
-                self_m: *const Model,
-                x_all: []const f32,
-                y_train: []const f32,
-                impute_mean: []const f32,
-                cat_mask_opt: ?[]const bool,
-                sum_num: []f32,
-                sum_cat: ?[]f32,
-                cell_out: []f32,
-                shifts: [8]usize,
-                n_train: usize,
-                C: usize,
-                G: usize,
-                F: usize,
-                F2: usize,
-                cell_D: usize,
-            };
-            eng.pool.parallelFor(R, 8, EmbCtx{
-                .self_m = self,
-                .x_all = x_all,
-                .y_train = y_train,
-                .impute_mean = impute_mean,
-                .cat_mask_opt = cat_mask_opt,
-                .sum_num = sum_num_buf.slice(f32),
-                .sum_cat = if (sum_cat_buf) |scb| scb.slice(f32) else null,
-                .cell_out = cell_out.slice(f32),
-                .shifts = shifts,
-                .n_train = n_train,
-                .C = C,
-                .G = G,
-                .F = F,
-                .F2 = F2,
-                .cell_D = cell_D,
-            }, struct {
-                fn run(ctx: EmbCtx, r0: usize, r1: usize) void {
-                    const m = ctx.self_m;
-                    for (r0..r1) |r| {
-                        const is_tr = r < ctx.n_train;
-                        var y_cls: usize = 0;
-                        var y_val: f32 = 0.0;
-                        if (is_tr) {
-                            if (m.cfg.max_classes > 0) {
-                                y_cls = @min(m.cfg.max_classes - 1, @as(usize, @intFromFloat(@max(0.0, @round(ctx.y_train[r])))));
-                            } else {
-                                y_val = ctx.y_train[r];
-                            }
-                        }
-
-                        for (0..ctx.C) |c| {
-                            const rc = r * ctx.C + c;
-                            const sn = ctx.sum_num[rc * ctx.F2 .. (rc + 1) * ctx.F2];
-                            @memset(sn, 0.0);
-                            const sc_opt: ?[]f32 = if (ctx.sum_cat) |sc_all| sc_all[rc * ctx.F2 .. (rc + 1) * ctx.F2] else null;
-                            if (sc_opt) |sc| @memset(sc, 0.0);
-
-                            var num_cnt: usize = 0;
-                            var cat_cnt: usize = 0;
-                            var miss: [8]f32 = @splat(0.0);
-
-                            for (0..ctx.G) |g| {
-                                const sc_col = (c + ctx.shifts[g]) % ctx.C;
-                                const raw = ctx.x_all[r * ctx.C + sc_col];
-                                const is_nan = std.math.isNan(raw);
-                                if (is_nan) miss[g] = 1.0;
-                                const v: f32 = if (is_nan) ctx.impute_mean[sc_col] else raw;
-                                const is_cat = if (ctx.cat_mask_opt) |cm| cm[sc_col] else false;
-                                const freq = if (is_cat) m.cat_freq[g * ctx.F .. (g + 1) * ctx.F] else m.num_freq[g * ctx.F .. (g + 1) * ctx.F];
-                                const acc = if (is_cat) sc_opt.? else sn;
-                                if (is_cat) cat_cnt += 1 else num_cnt += 1;
-                                for (0..ctx.F) |fi| {
-                                    const ang = v * freq[fi];
-                                    acc[fi] += @sin(ang);
-                                    acc[ctx.F + fi] += @cos(ang);
-                                }
-                            }
-
-                            const out_vec = ctx.cell_out[rc * ctx.cell_D .. (rc + 1) * ctx.cell_D];
-                            const nc_f: f32 = @floatFromInt(num_cnt);
-                            const cc_f: f32 = @floatFromInt(cat_cnt);
-                            for (0..ctx.cell_D) |d| {
-                                var val: f32 = nc_f * m.num_lin_b[d] + cc_f * m.cat_lin_b[d];
-                                for (0..ctx.G) |g| {
-                                    if (miss[g] != 0.0) val += m.nan_lin_w[d * ctx.G + g];
-                                }
-                                if (is_tr) {
-                                    if (m.cfg.max_classes > 0) {
-                                        val += m.row_y_w[y_cls * ctx.cell_D + d];
-                                    } else {
-                                        val += y_val * m.row_y_w[d];
-                                    }
-                                }
-                                out_vec[d] = val;
-                            }
-                        }
-                    }
-                }
-            }.run);
-
-            try eng.gemm(sum_num_buf, self.num_lin_w, null, cell_out, R * C, true, diag);
-            if (sum_cat_buf) |scb| {
-                try eng.gemm(scb, self.cat_lin_w, null, cell_out, R * C, true, diag);
-            }
-            try eng.broadcastRows(self.readout_token_gpu, ro_buf, R, K, cell_D, diag);
-            try eng.concat3dTokens(ro_buf, cell_out, buf, R, K, C, cell_D, diag);
-
-            // 3. Interleaved Column + Row Encoder (same command buffer, zero sync, tight scratch!)
-            const max_nq_emb = @max(@max(C * M_ind, C * R), R * KC);
-            const max_nkv_emb = @max(@max(C * n_train, C * M_ind), R * KC);
-            const emb_sc = try KumoScratch.init(eng, max_nq_emb, max_nkv_emb, cell_D, self.cfg.num_embedding_heads, cell_D * 2, false, true, diag);
-            defer emb_sc.deinit();
-
-            const col_buf = try eng.allocF32Uninit(C * R * cell_D, diag);
-            defer col_buf.deinit();
-            const ind_buf = try eng.allocF32Uninit(C * M_ind * cell_D, diag);
-            defer ind_buf.deinit();
-            const h_buf = try eng.allocF32Uninit(C * M_ind * cell_D, diag);
-            defer h_buf.deinit();
-            const kv_train = try eng.allocF32Uninit(C * n_train * cell_D, diag);
-            defer kv_train.deinit();
-            const readout_out = try eng.allocF32Uninit(R * K * cell_D, diag);
-            defer readout_out.deinit();
-
-            const n_layers = self.cfg.num_embedding_layers;
-            for (0..n_layers) |li| {
-                const cblk = self.col_blocks[li];
-                const rblk = self.row_blocks[li];
-                const is_last = (li == n_layers - 1);
-
-                // Zero-sync GPU column extract + inducing_points broadcast
-                try eng.extractKumoCol(buf, col_buf, kv_train, R, C, K, n_train, cell_D, diag);
-                try eng.broadcastRows(cblk.inducing_points, ind_buf, C, M_ind, cell_D, diag);
-
-                // Col inducing_block: Q = ind_buf [C, M_ind, D], KV = kv_train [C, n_train, D]
-                try runKumoBlock(eng, cblk.inducing_block, ind_buf, kv_train, h_buf, C, M_ind, n_train, cell_D, self.cfg.num_embedding_heads, false, n_train, self.cfg.num_embedding_heads, &emb_sc, diag);
-                // Col output_block: Q = col_buf [C, R, D], KV = h_buf [C, M_ind, D]
-                try runKumoBlock(eng, cblk.output_block, col_buf, h_buf, col_buf, C, R, M_ind, cell_D, self.cfg.num_embedding_heads, false, M_ind, self.cfg.num_embedding_heads, &emb_sc, diag);
-
-                // Zero-sync GPU scatter back to buf[:, K:K+C, :]
-                try eng.scatterKumoCol(col_buf, buf, R, C, K, cell_D, diag);
-
-                // Row block: if last, query only readout tokens [R, K, cell_D]
-                if (is_last) {
-                    try eng.slice3dPrefix(buf, readout_out, R, KC, K, cell_D, diag);
-                    try runKumoBlock(eng, rblk, readout_out, buf, readout_out, R, K, KC, cell_D, self.cfg.num_embedding_heads, true, KC, self.cfg.num_embedding_heads, &emb_sc, diag);
-                } else {
-                    try runKumoBlock(eng, rblk, buf, null, buf, R, KC, KC, cell_D, self.cfg.num_embedding_heads, true, KC, self.cfg.num_embedding_heads, &emb_sc, diag);
-                }
-            }
-
-            // Final row RMSNorm on [R * K, cell_D] -> flattened [R, K * cell_D] = [R, icl_D]
-            try eng.rmsNorm(readout_out, self.row_norm, row_repr, R * K, cell_D, FLT_EPS, diag);
-            try eng.sync(diag);
         }
 
-        // 4. ICL Block
+        const sum_num_buf = try eng.allocF32Uninit(R * C * F2, diag);
+        defer sum_num_buf.deinit();
+        const sum_cat_buf: ?metal.Buffer = if (has_cat) try eng.allocF32Uninit(R * C * F2, diag) else null;
+        defer if (sum_cat_buf) |scb| scb.deinit();
+        const cell_out = try eng.allocF32Uninit(R * C * cell_D, diag);
+        defer cell_out.deinit();
+        const ro_buf = try eng.allocF32Uninit(R * K * cell_D, diag);
+        defer ro_buf.deinit();
+
+        // Precompute ICL target embeddings on CPU (eliminates mid-forward sync -> 1 single CB!)
+        const icl_y_buf = try eng.allocF32Uninit(n_train * icl_D, diag);
+        defer icl_y_buf.deinit();
         {
-            const rr = row_repr.slice(f32);
+            const iys = icl_y_buf.slice(f32);
             for (0..n_train) |r| {
                 const off = r * icl_D;
                 if (self.cfg.max_classes > 0) {
                     const yc = @min(self.cfg.max_classes - 1, @as(usize, @intFromFloat(@max(0.0, @round(y_train[r])))));
-                    for (0..icl_D) |d| rr[off + d] += self.icl_y_w[yc * icl_D + d];
+                    for (0..icl_D) |d| iys[off + d] = self.icl_y_w[yc * icl_D + d];
                 } else {
                     const yv = y_train[r];
-                    for (0..icl_D) |d| rr[off + d] += yv * self.icl_y_w[d];
+                    for (0..icl_D) |d| iys[off + d] = yv * self.icl_y_w[d];
                 }
             }
         }
+
+        var shifts: [8]usize = undefined;
+        for (0..G) |g| shifts[g] = (@as(usize, 1) << @intCast(g)) - 1;
+
+        const EmbCtx = struct {
+            self_m: *const Model,
+            x_all: []const f32,
+            y_train: []const f32,
+            impute_mean: []const f32,
+            cat_mask_opt: ?[]const bool,
+            sum_num: []f32,
+            sum_cat: ?[]f32,
+            cell_out: []f32,
+            shifts: [8]usize,
+            n_train: usize,
+            C: usize,
+            G: usize,
+            F: usize,
+            F2: usize,
+            cell_D: usize,
+        };
+        eng.pool.parallelFor(R, 8, EmbCtx{
+            .self_m = self,
+            .x_all = x_all,
+            .y_train = y_train,
+            .impute_mean = impute_mean,
+            .cat_mask_opt = cat_mask_opt,
+            .sum_num = sum_num_buf.slice(f32),
+            .sum_cat = if (sum_cat_buf) |scb| scb.slice(f32) else null,
+            .cell_out = cell_out.slice(f32),
+            .shifts = shifts,
+            .n_train = n_train,
+            .C = C,
+            .G = G,
+            .F = F,
+            .F2 = F2,
+            .cell_D = cell_D,
+        }, struct {
+            fn run(ctx: EmbCtx, r0: usize, r1: usize) void {
+                const m = ctx.self_m;
+                for (r0..r1) |r| {
+                    const is_tr = r < ctx.n_train;
+                    var y_cls: usize = 0;
+                    var y_val: f32 = 0.0;
+                    if (is_tr) {
+                        if (m.cfg.max_classes > 0) {
+                            y_cls = @min(m.cfg.max_classes - 1, @as(usize, @intFromFloat(@max(0.0, @round(ctx.y_train[r])))));
+                        } else {
+                            y_val = ctx.y_train[r];
+                        }
+                    }
+
+                    for (0..ctx.C) |c| {
+                        const rc = r * ctx.C + c;
+                        const sn = ctx.sum_num[rc * ctx.F2 .. (rc + 1) * ctx.F2];
+                        @memset(sn, 0.0);
+                        const sc_opt: ?[]f32 = if (ctx.sum_cat) |sc_all| sc_all[rc * ctx.F2 .. (rc + 1) * ctx.F2] else null;
+                        if (sc_opt) |sc| @memset(sc, 0.0);
+
+                        var num_cnt: usize = 0;
+                        var cat_cnt: usize = 0;
+                        var miss: [8]f32 = @splat(0.0);
+
+                        for (0..ctx.G) |g| {
+                            const sc_col = (c + ctx.shifts[g]) % ctx.C;
+                            const raw = ctx.x_all[r * ctx.C + sc_col];
+                            const is_nan = std.math.isNan(raw);
+                            if (is_nan) miss[g] = 1.0;
+                            const v: f32 = if (is_nan) ctx.impute_mean[sc_col] else raw;
+                            const is_cat = if (ctx.cat_mask_opt) |cm| cm[sc_col] else false;
+                            const freq = if (is_cat) m.cat_freq[g * ctx.F .. (g + 1) * ctx.F] else m.num_freq[g * ctx.F .. (g + 1) * ctx.F];
+                            const acc = if (is_cat) sc_opt.? else sn;
+                            if (is_cat) cat_cnt += 1 else num_cnt += 1;
+                            for (0..ctx.F) |fi| {
+                                const ang = v * freq[fi];
+                                acc[fi] += @sin(ang);
+                                acc[ctx.F + fi] += @cos(ang);
+                            }
+                        }
+
+                        const out_vec = ctx.cell_out[rc * ctx.cell_D .. (rc + 1) * ctx.cell_D];
+                        const nc_f: f32 = @floatFromInt(num_cnt);
+                        const cc_f: f32 = @floatFromInt(cat_cnt);
+                        for (0..ctx.cell_D) |d| {
+                            var val: f32 = nc_f * m.num_lin_b[d] + cc_f * m.cat_lin_b[d];
+                            for (0..ctx.G) |g| {
+                                if (miss[g] != 0.0) val += m.nan_lin_w[d * ctx.G + g];
+                            }
+                            if (is_tr) {
+                                if (m.cfg.max_classes > 0) {
+                                    val += m.row_y_w[y_cls * ctx.cell_D + d];
+                                } else {
+                                    val += y_val * m.row_y_w[d];
+                                }
+                            }
+                            out_vec[d] = val;
+                        }
+                    }
+                }
+            }
+        }.run);
+
+        try eng.gemm(sum_num_buf, self.num_lin_w, null, cell_out, R * C, true, diag);
+        if (sum_cat_buf) |scb| {
+            try eng.gemm(scb, self.cat_lin_w, null, cell_out, R * C, true, diag);
+        }
+        try eng.broadcastRows(self.readout_token_gpu, ro_buf, R, K, cell_D, diag);
+        try eng.concat3dTokens(ro_buf, cell_out, buf, R, K, C, cell_D, diag);
+
+        // 3. Interleaved Column + Row Encoder (same command buffer, zero sync, tight scratch!)
+        const max_nq_emb = @max(@max(C * M_ind, C * R), R * KC);
+        const max_nkv_emb = @max(@max(C * n_train, C * M_ind), R * KC);
+        const emb_sc = try KumoScratch.init(eng, max_nq_emb, max_nkv_emb, cell_D, self.cfg.num_embedding_heads, cell_D * 2, false, true, diag);
+        defer emb_sc.deinit();
+
+        const col_buf = try eng.allocF32Uninit(C * R * cell_D, diag);
+        defer col_buf.deinit();
+        const ind_buf = try eng.allocF32Uninit(C * M_ind * cell_D, diag);
+        defer ind_buf.deinit();
+        const h_buf = try eng.allocF32Uninit(C * M_ind * cell_D, diag);
+        defer h_buf.deinit();
+        const kv_train = try eng.allocF32Uninit(C * n_train * cell_D, diag);
+        defer kv_train.deinit();
+        const readout_out = try eng.allocF32Uninit(R * K * cell_D, diag);
+        defer readout_out.deinit();
+
+        const n_layers = self.cfg.num_embedding_layers;
+        for (0..n_layers) |li| {
+            const cblk = self.col_blocks[li];
+            const rblk = self.row_blocks[li];
+            const is_last = (li == n_layers - 1);
+
+            // Zero-sync GPU column extract + inducing_points broadcast
+            try eng.extractKumoCol(buf, col_buf, kv_train, R, C, K, n_train, cell_D, diag);
+            try eng.broadcastRows(cblk.inducing_points, ind_buf, C, M_ind, cell_D, diag);
+
+            // Col inducing_block: Q = ind_buf [C, M_ind, D], KV = kv_train [C, n_train, D]
+            try runKumoBlock(eng, cblk.inducing_block, ind_buf, kv_train, h_buf, C, M_ind, n_train, cell_D, self.cfg.num_embedding_heads, false, n_train, self.cfg.num_embedding_heads, &emb_sc, diag);
+            // Col output_block: Q = col_buf [C, R, D], KV = h_buf [C, M_ind, D]
+            try runKumoBlock(eng, cblk.output_block, col_buf, h_buf, col_buf, C, R, M_ind, cell_D, self.cfg.num_embedding_heads, false, M_ind, self.cfg.num_embedding_heads, &emb_sc, diag);
+
+            // Zero-sync GPU scatter back to buf[:, K:K+C, :]
+            try eng.scatterKumoCol(col_buf, buf, R, C, K, cell_D, diag);
+
+            // Row block: if last, query only readout tokens [R, K, cell_D]
+            if (is_last) {
+                try eng.slice3dPrefix(buf, readout_out, R, KC, K, cell_D, diag);
+                try runKumoBlock(eng, rblk, readout_out, buf, readout_out, R, K, KC, cell_D, self.cfg.num_embedding_heads, true, KC, self.cfg.num_embedding_heads, &emb_sc, diag);
+            } else {
+                try runKumoBlock(eng, rblk, buf, null, buf, R, KC, KC, cell_D, self.cfg.num_embedding_heads, true, KC, self.cfg.num_embedding_heads, &emb_sc, diag);
+            }
+        }
+
+        // Final row RMSNorm on [R * K, cell_D] -> flattened [R, K * cell_D] = [R, icl_D]
+        try eng.rmsNorm(readout_out, self.row_norm, row_repr, R * K, cell_D, FLT_EPS, diag);
+
+        // 4. ICL Block (zero mid-forward sync -> 1 single command buffer!)
+        try eng.addScaled(row_repr, icl_y_buf, n_train * icl_D, 1.0, diag);
 
         const out_dim = self.outDim();
         const result = try self.allocator.alloc(f32, n_test * out_dim);
@@ -763,7 +766,7 @@ const KumoScratch = struct {
             .qkv_tmp = try eng.allocF32Uninit(qkv_n, diag),
             .k_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
             .v_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
-            .attn_out = try eng.allocF32Uninit(q_n, diag),
+            .attn_out = try eng.allocActUninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
             .mlp_norm = try eng.allocActUninit(q_n, diag),
             .mlp_hid = try eng.allocActUninit(max_nq * d_ff, diag),
@@ -840,10 +843,10 @@ fn runKumoBlock(
         }
     }
 
-    // 5. SDPA + out_proj + fused Add+RMSNorm + FP16 AMP MLP
+    // 5. SDPA (direct FP16 output under --f16) + out_proj (half x half MPP!) + fused Add+RMSNorm + FP16 AMP MLP
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, Hkv, hd, scale, 0, diag);
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
+    try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, Hkv, hd, scale, 0, diag);
+    try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) try eng.copyF32(q_in, out, nq * D, diag);
     try eng.addRmsNormAct(out, sc.proj_out, blk.mlp_norm, sc.mlp_norm, nq, D, FLT_EPS, diag);
     try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, nq, diag);
@@ -887,14 +890,15 @@ fn runKumoIclGqaBlock(
         try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, R, false, diag);
         try eng.qRopeRmsNormScale(sc.q, blk.head_scale, 1, R, H, hd, false, 0.0, true, QK_EPS, false, n_train, diag);
 
+        const aes = eng.actElemSize();
         const q_ctx = sc.q.sub(0, n_train * D * @sizeOf(f32));
         const q_tst = sc.q.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
-        const a_ctx = sc.attn_out.sub(0, n_train * D * @sizeOf(f32));
-        const a_tst = sc.attn_out.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
-        try eng.sdpaBatched(q_ctx, sc.k, sc.v, a_ctx, 1, n_train, n_train, H, H, hd, scale, 0, diag);
-        try eng.sdpaBatched(q_tst, sc.k_gqa.?, sc.v_gqa.?, a_tst, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
+        const a_ctx = sc.attn_out.sub(0, n_train * D * aes);
+        const a_tst = sc.attn_out.sub(n_train * D * aes, n_test * D * aes);
+        try eng.sdpaBatchedActOut(q_ctx, sc.k, sc.v, a_ctx, 1, n_train, n_train, H, H, hd, scale, 0, diag);
+        try eng.sdpaBatchedActOut(q_tst, sc.k_gqa.?, sc.v_gqa.?, a_tst, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
 
-        try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, R, false, diag);
+        try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, R, false, diag);
         try eng.addRmsNormAct(row_repr, sc.proj_out, blk.mlp_norm, sc.mlp_norm, R, D, FLT_EPS, diag);
         try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, R, diag);
         try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, row_repr, R, true, diag);
@@ -902,8 +906,8 @@ fn runKumoIclGqaBlock(
         try eng.rmsNormAct(tst_buf, blk.query_norm, sc.q_norm, n_test, D, FLT_EPS, diag);
         try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, n_test, false, diag);
         try eng.qRopeRmsNormScale(sc.q, blk.head_scale, 1, n_test, H, hd, false, 0.0, true, QK_EPS, false, n_train, diag);
-        try eng.sdpaBatched(sc.q, sc.k_gqa.?, sc.v_gqa.?, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
-        try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_test, false, diag);
+        try eng.sdpaBatchedActOut(sc.q, sc.k_gqa.?, sc.v_gqa.?, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
+        try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, n_test, false, diag);
         try eng.copyF32(tst_buf, test_out, n_test * D, diag);
         try eng.addRmsNormAct(test_out, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_test, D, FLT_EPS, diag);
         try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_test, diag);

@@ -72,6 +72,10 @@ pub const LogScaleParams = extern struct { BL: u32, H: u32, D: u32, log_k: f32, 
 pub const CausiloEmbPostParams = extern struct { R: u32, C: u32, W: u32, n_train: u32 };
 pub const SplitQkvParams = extern struct { M: u32, D: u32 };
 pub const SwigluSplitParams = extern struct { rows: u32, d_ff: u32 };
+pub const AddColYParams = extern struct { G: u32, T: u32, n_train: u32, E: u32 };
+pub const ColToRowParams = extern struct { G: u32, T: u32, n_cls: u32, E: u32 };
+pub const TabPfnV26AssembleParams = extern struct { T_think: u32, Ri: u32, G: u32, E: u32 };
+pub const ExtractColParams = extern struct { r_off: u32, n_rows: u32, C_tot: u32, col_idx: u32, E: u32 };
 
 // ============================================================================
 // Optional macOS Accelerate AMX (`cblas_sgemm`) dynamic loader
@@ -328,6 +332,7 @@ pub const Engine = struct {
     last_gpu_us: f64 = 0.0,
     batched_gpu_us: f64 = 0.0,
     has_mpp: bool = false,
+    has_mpp_sdpa: bool = false,
     mpp_lib: ?metal.Id = null,
     p_mpp_gemm_f32: metal.Pipeline = .{},
     p_mpp_gemm_f16: metal.Pipeline = .{},
@@ -335,6 +340,16 @@ pub const Engine = struct {
     p_mpp_gemm_f16_x16_y16: metal.Pipeline = .{},
     p_mpp_gemm_f16_x32_y16: metal.Pipeline = .{},
     p_mpp_gemm_bf16: metal.Pipeline = .{},
+    p_mpp_gemm_f16_x16_y16_64x64: metal.Pipeline = .{},
+    p_mpp_gemm_f16_x16_y32_64x64: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_d16: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_d32: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_d64: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_d128: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_out16_d16: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_out16_d32: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_out16_d64: metal.Pipeline = .{},
+    p_mpp_sdpa_flash_f16_out16_d128: metal.Pipeline = .{},
 
     // Cached Metal pipelines
     p_gemm_f32: metal.Pipeline = .{},
@@ -368,6 +383,7 @@ pub const Engine = struct {
     p_rope: metal.Pipeline = .{},
     p_qassmax: metal.Pipeline = .{},
     p_sdpa: metal.Pipeline = .{},
+    p_sdpa_f16out: metal.Pipeline = .{},
     p_sdpa_flash_f32_d16: metal.Pipeline = .{},
     p_sdpa_flash_f32_d32: metal.Pipeline = .{},
     p_sdpa_flash_f32_d64: metal.Pipeline = .{},
@@ -376,6 +392,10 @@ pub const Engine = struct {
     p_sdpa_flash_f16_d32: metal.Pipeline = .{},
     p_sdpa_flash_f16_d64: metal.Pipeline = .{},
     p_sdpa_flash_f16_d128: metal.Pipeline = .{},
+    p_sdpa_flash_f16_out16_d16: metal.Pipeline = .{},
+    p_sdpa_flash_f16_out16_d32: metal.Pipeline = .{},
+    p_sdpa_flash_f16_out16_d64: metal.Pipeline = .{},
+    p_sdpa_flash_f16_out16_d128: metal.Pipeline = .{},
     p_split_kv_rope_rmsnorm: metal.Pipeline = .{},
     p_q_rope_rmsnorm_scale: metal.Pipeline = .{},
     p_transpose_rce: metal.Pipeline = .{},
@@ -383,7 +403,9 @@ pub const Engine = struct {
     p_copy_f32: metal.Pipeline = .{},
     p_broadcast_rows: metal.Pipeline = .{},
     p_slice_3d_prefix: metal.Pipeline = .{},
+    p_slice_3d_prefix_f16: metal.Pipeline = .{},
     p_concat_3d_tokens: metal.Pipeline = .{},
+    p_concat_3d_tokens_f16: metal.Pipeline = .{},
     p_split_3d_tokens: metal.Pipeline = .{},
     p_extract_kumo_col: metal.Pipeline = .{},
     p_scatter_kumo_col: metal.Pipeline = .{},
@@ -393,6 +415,10 @@ pub const Engine = struct {
     p_split_kv: metal.Pipeline = .{},
     p_swiglu_split_mul_f32: metal.Pipeline = .{},
     p_swiglu_split_mul_f16: metal.Pipeline = .{},
+    p_add_col_y_emb: metal.Pipeline = .{},
+    p_col_to_row_cls: metal.Pipeline = .{},
+    p_assemble_tabpfn_v26: metal.Pipeline = .{},
+    p_extract_col_slice: metal.Pipeline = .{},
 
     // Active batched Metal command buffer (null when idle or on CPU)
     active_cb: ?metal.CommandBuffer = null,
@@ -456,6 +482,7 @@ pub const Engine = struct {
             eng.p_rope = try eng.dev.pipeline("rope_1d", diag);
             eng.p_qassmax = try eng.dev.pipeline("qassmax_apply", diag);
             eng.p_sdpa = try eng.dev.pipeline("sdpa_batched", diag);
+            eng.p_sdpa_f16out = try eng.dev.pipeline("sdpa_batched_f16out", diag);
             eng.p_sdpa_flash_f32_d16 = try eng.dev.pipeline("sdpa_flash_f32_d16", diag);
             eng.p_sdpa_flash_f32_d32 = try eng.dev.pipeline("sdpa_flash_f32_d32", diag);
             eng.p_sdpa_flash_f32_d64 = try eng.dev.pipeline("sdpa_flash_f32_d64", diag);
@@ -464,6 +491,10 @@ pub const Engine = struct {
             eng.p_sdpa_flash_f16_d32 = try eng.dev.pipeline("sdpa_flash_f16_d32", diag);
             eng.p_sdpa_flash_f16_d64 = try eng.dev.pipeline("sdpa_flash_f16_d64", diag);
             eng.p_sdpa_flash_f16_d128 = try eng.dev.pipeline("sdpa_flash_f16_d128", diag);
+            eng.p_sdpa_flash_f16_out16_d16 = try eng.dev.pipeline("sdpa_flash_f16_out16_d16", diag);
+            eng.p_sdpa_flash_f16_out16_d32 = try eng.dev.pipeline("sdpa_flash_f16_out16_d32", diag);
+            eng.p_sdpa_flash_f16_out16_d64 = try eng.dev.pipeline("sdpa_flash_f16_out16_d64", diag);
+            eng.p_sdpa_flash_f16_out16_d128 = try eng.dev.pipeline("sdpa_flash_f16_out16_d128", diag);
             eng.p_split_kv_rope_rmsnorm = try eng.dev.pipeline("split_kv_rope_rmsnorm", diag);
             eng.p_q_rope_rmsnorm_scale = try eng.dev.pipeline("q_rope_rmsnorm_scale", diag);
             eng.p_transpose_rce = try eng.dev.pipeline("transpose_rce", diag);
@@ -471,7 +502,9 @@ pub const Engine = struct {
             eng.p_copy_f32 = try eng.dev.pipeline("copy_f32", diag);
             eng.p_broadcast_rows = try eng.dev.pipeline("broadcast_rows", diag);
             eng.p_slice_3d_prefix = try eng.dev.pipeline("slice_3d_prefix", diag);
+            eng.p_slice_3d_prefix_f16 = try eng.dev.pipeline("slice_3d_prefix_f16", diag);
             eng.p_concat_3d_tokens = try eng.dev.pipeline("concat_3d_tokens", diag);
+            eng.p_concat_3d_tokens_f16 = try eng.dev.pipeline("concat_3d_tokens_f16", diag);
             eng.p_split_3d_tokens = try eng.dev.pipeline("split_3d_tokens", diag);
             eng.p_extract_kumo_col = try eng.dev.pipeline("extract_kumo_col", diag);
             eng.p_scatter_kumo_col = try eng.dev.pipeline("scatter_kumo_col", diag);
@@ -481,8 +514,12 @@ pub const Engine = struct {
             eng.p_split_kv = try eng.dev.pipeline("split_kv", diag);
             eng.p_swiglu_split_mul_f32 = try eng.dev.pipeline("swiglu_split_mul_f32", diag);
             eng.p_swiglu_split_mul_f16 = try eng.dev.pipeline("swiglu_split_mul_f16", diag);
+            eng.p_add_col_y_emb = try eng.dev.pipeline("add_col_y_emb", diag);
+            eng.p_col_to_row_cls = try eng.dev.pipeline("col_to_row_cls", diag);
+            eng.p_assemble_tabpfn_v26 = try eng.dev.pipeline("assemble_tabpfn_v26", diag);
+            eng.p_extract_col_slice = try eng.dev.pipeline("extract_col_slice", diag);
 
-            // Optional Metal 4 MPP TensorOps Neural Accelerator GEMMs (macOS 26+/M5+)
+            // Optional Metal 4 MPP TensorOps Neural Accelerator GEMMs & FlashAttention (macOS 26+/M5+)
             var mpp_diag: metal.Diag = .{};
             if (eng.dev.compileLibraryOpt(mpp_shader_source, 0x40000, &mpp_diag)) |mlib| {
                 const mf32 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f32_nt", &mpp_diag);
@@ -491,6 +528,16 @@ pub const Engine = struct {
                 const m1616 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x16_y16_nt", &mpp_diag);
                 const m3216 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x32_y16_nt", &mpp_diag);
                 const mbf16 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_bf16_nt", &mpp_diag);
+                const m1616_64 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x16_y16_64x64_nt", &mpp_diag);
+                const m1632_64 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x16_y32_64x64_nt", &mpp_diag);
+                const sd16 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_d16", &mpp_diag);
+                const sd32 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_d32", &mpp_diag);
+                const sd64 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_d64", &mpp_diag);
+                const sd128 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_d128", &mpp_diag);
+                const so16 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_out16_d16", &mpp_diag);
+                const so32 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_out16_d32", &mpp_diag);
+                const so64 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_out16_d64", &mpp_diag);
+                const so128 = eng.dev.pipelineFromLib(mlib, "mpp_sdpa_flash_f16_out16_d128", &mpp_diag);
                 if (mf32 != null and mf16 != null and m1632 != null and m1616 != null and m3216 != null and mbf16 != null) {
                     eng.mpp_lib = mlib;
                     eng.p_mpp_gemm_f32 = mf32.?;
@@ -499,7 +546,31 @@ pub const Engine = struct {
                     eng.p_mpp_gemm_f16_x16_y16 = m1616.?;
                     eng.p_mpp_gemm_f16_x32_y16 = m3216.?;
                     eng.p_mpp_gemm_bf16 = mbf16.?;
+                    if (m1616_64) |p| eng.p_mpp_gemm_f16_x16_y16_64x64 = p;
+                    if (m1632_64) |p| eng.p_mpp_gemm_f16_x16_y32_64x64 = p;
                     eng.has_mpp = true;
+                    if (sd16 != null and sd32 != null and sd64 != null and sd128 != null and
+                        so16 != null and so32 != null and so64 != null and so128 != null)
+                    {
+                        eng.p_mpp_sdpa_flash_f16_d16 = sd16.?;
+                        eng.p_mpp_sdpa_flash_f16_d32 = sd32.?;
+                        eng.p_mpp_sdpa_flash_f16_d64 = sd64.?;
+                        eng.p_mpp_sdpa_flash_f16_d128 = sd128.?;
+                        eng.p_mpp_sdpa_flash_f16_out16_d16 = so16.?;
+                        eng.p_mpp_sdpa_flash_f16_out16_d32 = so32.?;
+                        eng.p_mpp_sdpa_flash_f16_out16_d64 = so64.?;
+                        eng.p_mpp_sdpa_flash_f16_out16_d128 = so128.?;
+                        eng.has_mpp_sdpa = true;
+                    } else {
+                        if (sd16) |p| p.deinit();
+                        if (sd32) |p| p.deinit();
+                        if (sd64) |p| p.deinit();
+                        if (sd128) |p| p.deinit();
+                        if (so16) |p| p.deinit();
+                        if (so32) |p| p.deinit();
+                        if (so64) |p| p.deinit();
+                        if (so128) |p| p.deinit();
+                    }
                 } else {
                     if (mf32) |p| p.deinit();
                     if (mf16) |p| p.deinit();
@@ -507,8 +578,20 @@ pub const Engine = struct {
                     if (m1616) |p| p.deinit();
                     if (m3216) |p| p.deinit();
                     if (mbf16) |p| p.deinit();
+                    if (m1616_64) |p| p.deinit();
+                    if (m1632_64) |p| p.deinit();
+                    if (sd16) |p| p.deinit();
+                    if (sd32) |p| p.deinit();
+                    if (sd64) |p| p.deinit();
+                    if (sd128) |p| p.deinit();
+                    if (so16) |p| p.deinit();
+                    if (so32) |p| p.deinit();
+                    if (so64) |p| p.deinit();
+                    if (so128) |p| p.deinit();
                     metal.release(mlib);
                 }
+            } else {
+                std.debug.print("note: Metal 4 MPP shader compile skipped: {s}\n", .{mpp_diag.message()});
             }
         }
 
@@ -548,6 +631,7 @@ pub const Engine = struct {
         self.p_rope.deinit();
         self.p_qassmax.deinit();
         self.p_sdpa.deinit();
+        self.p_sdpa_f16out.deinit();
         self.p_sdpa_flash_f32_d16.deinit();
         self.p_sdpa_flash_f32_d32.deinit();
         self.p_sdpa_flash_f32_d64.deinit();
@@ -556,6 +640,10 @@ pub const Engine = struct {
         self.p_sdpa_flash_f16_d32.deinit();
         self.p_sdpa_flash_f16_d64.deinit();
         self.p_sdpa_flash_f16_d128.deinit();
+        self.p_sdpa_flash_f16_out16_d16.deinit();
+        self.p_sdpa_flash_f16_out16_d32.deinit();
+        self.p_sdpa_flash_f16_out16_d64.deinit();
+        self.p_sdpa_flash_f16_out16_d128.deinit();
         self.p_split_kv_rope_rmsnorm.deinit();
         self.p_q_rope_rmsnorm_scale.deinit();
         self.p_transpose_rce.deinit();
@@ -563,7 +651,9 @@ pub const Engine = struct {
         self.p_copy_f32.deinit();
         self.p_broadcast_rows.deinit();
         self.p_slice_3d_prefix.deinit();
+        self.p_slice_3d_prefix_f16.deinit();
         self.p_concat_3d_tokens.deinit();
+        self.p_concat_3d_tokens_f16.deinit();
         self.p_split_3d_tokens.deinit();
         self.p_extract_kumo_col.deinit();
         self.p_scatter_kumo_col.deinit();
@@ -573,12 +663,26 @@ pub const Engine = struct {
         self.p_split_kv.deinit();
         self.p_swiglu_split_mul_f32.deinit();
         self.p_swiglu_split_mul_f16.deinit();
+        self.p_add_col_y_emb.deinit();
+        self.p_col_to_row_cls.deinit();
+        self.p_assemble_tabpfn_v26.deinit();
+        self.p_extract_col_slice.deinit();
         self.p_mpp_gemm_f32.deinit();
         self.p_mpp_gemm_f16.deinit();
         self.p_mpp_gemm_f16_x16_y32.deinit();
         self.p_mpp_gemm_f16_x16_y16.deinit();
         self.p_mpp_gemm_f16_x32_y16.deinit();
         self.p_mpp_gemm_bf16.deinit();
+        self.p_mpp_gemm_f16_x16_y16_64x64.deinit();
+        self.p_mpp_gemm_f16_x16_y32_64x64.deinit();
+        self.p_mpp_sdpa_flash_f16_d16.deinit();
+        self.p_mpp_sdpa_flash_f16_d32.deinit();
+        self.p_mpp_sdpa_flash_f16_d64.deinit();
+        self.p_mpp_sdpa_flash_f16_d128.deinit();
+        self.p_mpp_sdpa_flash_f16_out16_d16.deinit();
+        self.p_mpp_sdpa_flash_f16_out16_d32.deinit();
+        self.p_mpp_sdpa_flash_f16_out16_d64.deinit();
+        self.p_mpp_sdpa_flash_f16_out16_d128.deinit();
         if (self.mpp_lib) |mlib| metal.release(mlib);
         self.dummy_buf.deinit();
         self.pool.destroy();
@@ -852,7 +956,7 @@ pub const Engine = struct {
         self.profile_enabled = false;
         defer self.profile_enabled = prev_prof;
 
-        std.debug.print("=== ztab Metal Kernel Microbenchmark ({s}, mpp={}) ===\n", .{ self.dev.name(), self.has_mpp });
+        std.debug.print("=== ztab Metal Kernel Microbenchmark ({s}, mpp={}, mpp_sdpa={}) ===\n", .{ self.dev.name(), self.has_mpp, self.has_mpp_sdpa });
         const gemm_shapes = [_][3]usize{
             .{ 15360, 256, 128 },
             .{ 640, 1024, 1024 },
@@ -963,6 +1067,17 @@ pub const Engine = struct {
                 const us = self.last_gpu_us / @as(f64, @floatFromInt(iters));
                 std.debug.print("  SDPA flash_{s:3} B={d:3} H={d:2} Lq={d:3} Lk={d:3} D={d:3}: {d:7.1} us\n", .{ @tagName(prec), B, H, Lq, Lk, D, us });
             }
+            {
+                self.precision = .f16;
+                const o16 = try self.dev.bufferUninit(B * Lq * H * D * @sizeOf(u16), diag);
+                defer o16.deinit();
+                for (0..warmup) |_| try self.sdpaBatchedActOut(q, k, v, o16, B, Lq, Lk, H, H, D, scale, 0, diag);
+                try self.sync(diag);
+                for (0..iters) |_| try self.sdpaBatchedActOut(q, k, v, o16, B, Lq, Lk, H, H, D, scale, 0, diag);
+                try self.sync(diag);
+                const us = self.last_gpu_us / @as(f64, @floatFromInt(iters));
+                std.debug.print("  SDPA out16     B={d:3} H={d:2} Lq={d:3} Lk={d:3} D={d:3}: {d:7.1} us\n", .{ B, H, Lq, Lk, D, us });
+            }
             if (B == 640 and Lq == 24) {
                 for (0..warmup) |_| {
                     const enc = try self.ensureEncoder(diag);
@@ -1019,6 +1134,10 @@ pub const Engine = struct {
         return !self.dev.is_cpu and self.precision == .f16;
     }
 
+    pub fn actElemSize(self: *const Engine) usize {
+        return if (self.useActF16()) @sizeOf(u16) else @sizeOf(f32);
+    }
+
     pub fn allocActUninit(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
         const bytes = if (self.useActF16()) count * @sizeOf(u16) else count * @sizeOf(f32);
         if (self.profile_enabled) {
@@ -1058,6 +1177,7 @@ pub const Engine = struct {
         const has_bias: u32 = (@as(u32, if (bias != null) 1 else 0)) |
             (@as(u32, if (accumulate) 2 else 0)) |
             (@as(u32, if (apply_gelu) 4 else 0));
+        var tile_n: usize = 64;
         if (w.dtype == .q8) {
             const qparams: GemmQ8Params = .{
                 .M = @intCast(M),
@@ -1080,9 +1200,15 @@ pub const Engine = struct {
                 .K = @intCast(K),
                 .has_bias = has_bias,
             };
-            const pipe = if (self.has_mpp)
+            // Shape/dtype-aware MPP dispatch (measured on Apple M5 Ultra):
+            // - half x half: MPP wins on 100% of shapes; 64x64 tile wins when M >= 640 && N >= 2048.
+            // - f32/bf16/mixed (x32): MPP 64x32 beats MSL 3.1 64x64 on all shapes EXCEPT tiny-K tall-skinny (K <= 128 && M >= 4096).
+            const is_x16_w16 = x_f16 and w.dtype == .f16;
+            const use_mpp = self.has_mpp and (is_x16_w16 or !(K <= 128 and M >= 4096));
+            const use_mpp_64x64 = self.has_mpp and is_x16_w16 and self.p_mpp_gemm_f16_x16_y16_64x64.obj != null and (M >= 640 and N >= 2048);
+            const pipe = if (use_mpp)
                 (if (w.dtype == .f16)
-                    if (x_f16 and y_f16) self.p_mpp_gemm_f16_x16_y16 else if (x_f16) self.p_mpp_gemm_f16_x16_y32 else if (y_f16) self.p_mpp_gemm_f16_x32_y16 else self.p_mpp_gemm_f16
+                    if (x_f16 and y_f16) (if (use_mpp_64x64) self.p_mpp_gemm_f16_x16_y16_64x64 else self.p_mpp_gemm_f16_x16_y16) else if (x_f16) (if (use_mpp_64x64) self.p_mpp_gemm_f16_x16_y32_64x64 else self.p_mpp_gemm_f16_x16_y32) else if (y_f16) self.p_mpp_gemm_f16_x32_y16 else self.p_mpp_gemm_f16
                 else if (w.dtype == .bf16)
                     self.p_mpp_gemm_bf16
                 else
@@ -1094,6 +1220,7 @@ pub const Engine = struct {
                     self.p_gemm_bf16
                 else
                     self.p_gemm_f32);
+            tile_n = if (use_mpp and !use_mpp_64x64) 32 else 64;
             enc.setPipeline(pipe);
             enc.setBuffer(x, 0, 0);
             enc.setBuffer(w.buf, 0, 1);
@@ -1101,7 +1228,6 @@ pub const Engine = struct {
             enc.setBuffer(y, 0, 3);
             enc.setValue(params, 4);
         }
-        const tile_n: usize = if (self.has_mpp and w.dtype != .q8) 32 else 64;
         enc.dispatchGroups(
             .{ .width = (N + tile_n - 1) / tile_n, .height = (M + 63) / 64, .depth = 1 },
             .{ .width = 128, .height = 1, .depth = 1 },
@@ -1571,7 +1697,7 @@ pub const Engine = struct {
         try self.profileRecord(.qassmax, BL, H, D, mode, diag);
     }
 
-    /// Batched SDPA: Q[B, Lq, Hq, D], K[B, Lk, Hkv, D], V[B, Lk, Hkv, D] -> O[B, Lq, Hq, D]
+    /// Batched SDPA: Q[B, Lq, Hq, D], K[B, Lk, Hkv, D], V[B, Lk, Hkv, D] -> O[B, Lq, Hq, D] (FP32 output).
     pub fn sdpaBatched(
         self: *Engine,
         q: metal.Buffer,
@@ -1588,8 +1714,49 @@ pub const Engine = struct {
         k_limit: usize,
         diag: *metal.Diag,
     ) !void {
+        return self.sdpaBatchedImpl(q, k, v, o, B, Lq, Lk, Hq, Hkv, D, scale, k_limit, false, diag);
+    }
+
+    /// Batched SDPA writing FP16 output when `useActF16()` is enabled (else FP32).
+    pub fn sdpaBatchedActOut(
+        self: *Engine,
+        q: metal.Buffer,
+        k: metal.Buffer,
+        v: metal.Buffer,
+        o: metal.Buffer,
+        B: usize,
+        Lq: usize,
+        Lk: usize,
+        Hq: usize,
+        Hkv: usize,
+        D: usize,
+        scale: f32,
+        k_limit: usize,
+        diag: *metal.Diag,
+    ) !void {
+        return self.sdpaBatchedImpl(q, k, v, o, B, Lq, Lk, Hq, Hkv, D, scale, k_limit, self.useActF16(), diag);
+    }
+
+    fn sdpaBatchedImpl(
+        self: *Engine,
+        q: metal.Buffer,
+        k: metal.Buffer,
+        v: metal.Buffer,
+        o: metal.Buffer,
+        B: usize,
+        Lq: usize,
+        Lk: usize,
+        Hq: usize,
+        Hkv: usize,
+        D: usize,
+        scale: f32,
+        k_limit: usize,
+        out_f16: bool,
+        diag: *metal.Diag,
+    ) !void {
         if (B * Lq == 0) return;
         if (self.dev.is_cpu) {
+            std.debug.assert(!out_f16);
             const qs = q.slice(f32);
             const ks = k.slice(f32);
             const vs = v.slice(f32);
@@ -1673,11 +1840,16 @@ pub const Engine = struct {
         }
         const k_end = if (k_limit > 0 and k_limit < Lk) k_limit else Lk;
         const enc = try self.ensureEncoder(diag);
+        // Strict upper-envelope dispatch measured on Apple M5 Ultra:
+        // MPP BN=64 wins on longer keys (k_end > 32) for D=32 and D=64 (Hq <= 8);
+        // MSL 3.1 BN=32 wins on short keys (k_end <= 32), D=16, Hq > 8 at D=64, and D=128.
+        const use_mpp_sdpa = self.precision != .f32 and self.has_mpp_sdpa and self.has_mpp and
+            k_end > 32 and (D == 32 or (D == 64 and Hq <= 8));
         const flash_pipe: ?metal.Pipeline = if (Lq >= 16 and k_end >= 16) switch (D) {
-            16 => if (self.precision == .f32) self.p_sdpa_flash_f32_d16 else self.p_sdpa_flash_f16_d16,
-            32 => if (self.precision == .f32) self.p_sdpa_flash_f32_d32 else self.p_sdpa_flash_f16_d32,
-            64 => if (self.precision == .f32) self.p_sdpa_flash_f32_d64 else self.p_sdpa_flash_f16_d64,
-            128 => if (self.precision == .f32) self.p_sdpa_flash_f32_d128 else self.p_sdpa_flash_f16_d128,
+            16 => if (self.precision == .f32) self.p_sdpa_flash_f32_d16 else if (use_mpp_sdpa) (if (out_f16) self.p_mpp_sdpa_flash_f16_out16_d16 else self.p_mpp_sdpa_flash_f16_d16) else if (out_f16) self.p_sdpa_flash_f16_out16_d16 else self.p_sdpa_flash_f16_d16,
+            32 => if (self.precision == .f32) self.p_sdpa_flash_f32_d32 else if (use_mpp_sdpa) (if (out_f16) self.p_mpp_sdpa_flash_f16_out16_d32 else self.p_mpp_sdpa_flash_f16_d32) else if (out_f16) self.p_sdpa_flash_f16_out16_d32 else self.p_sdpa_flash_f16_d32,
+            64 => if (self.precision == .f32) self.p_sdpa_flash_f32_d64 else if (use_mpp_sdpa) (if (out_f16) self.p_mpp_sdpa_flash_f16_out16_d64 else self.p_mpp_sdpa_flash_f16_d64) else if (out_f16) self.p_sdpa_flash_f16_out16_d64 else self.p_sdpa_flash_f16_d64,
+            128 => if (self.precision == .f32) self.p_sdpa_flash_f32_d128 else if (use_mpp_sdpa) (if (out_f16) self.p_mpp_sdpa_flash_f16_out16_d128 else self.p_mpp_sdpa_flash_f16_d128) else if (out_f16) self.p_sdpa_flash_f16_out16_d128 else self.p_sdpa_flash_f16_d128,
             else => null,
         } else null;
         if (flash_pipe) |fp| {
@@ -1700,7 +1872,7 @@ pub const Engine = struct {
             try self.profileRecord(if (self.precision == .f32) .sdpa_flash_f32 else .sdpa_flash_f16, B, Lq, k_end, Hq * 1000 + D, diag);
             return;
         }
-        enc.setPipeline(self.p_sdpa);
+        enc.setPipeline(if (out_f16) self.p_sdpa_f16out else self.p_sdpa);
         enc.setBuffer(q, 0, 0);
         enc.setBuffer(k, 0, 1);
         enc.setBuffer(v, 0, 2);
@@ -1846,6 +2018,171 @@ pub const Engine = struct {
         enc.setValue(Concat3dParams{ .B = @intCast(B), .La = @intCast(La), .Lb = @intCast(Lb), .D = @intCast(D) }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
         try self.profileRecord(.layout, B, La, Lb, D, diag);
+    }
+
+    pub fn concat3dTokensAct(self: *Engine, a: metal.Buffer, b: metal.Buffer, dst: metal.Buffer, B: usize, La: usize, Lb: usize, D: usize, diag: *metal.Diag) !void {
+        if (!self.useActF16()) return self.concat3dTokens(a, b, dst, B, La, Lb, D, diag);
+        const Lab = La + Lb;
+        const total = B * Lab * D;
+        if (total == 0) return;
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_concat_3d_tokens_f16);
+        enc.setBuffer(a, 0, 0);
+        enc.setBuffer(b, 0, 1);
+        enc.setBuffer(dst, 0, 2);
+        enc.setValue(Concat3dParams{ .B = @intCast(B), .La = @intCast(La), .Lb = @intCast(Lb), .D = @intCast(D) }, 3);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, La, Lb, D, diag);
+    }
+
+    pub fn slice3dPrefixAct(self: *Engine, src: metal.Buffer, dst: metal.Buffer, B: usize, L_src: usize, L_dst: usize, D: usize, diag: *metal.Diag) !void {
+        if (!self.useActF16()) return self.slice3dPrefix(src, dst, B, L_src, L_dst, D, diag);
+        const total = B * L_dst * D;
+        if (total == 0) return;
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_slice_3d_prefix_f16);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(dst, 0, 1);
+        enc.setValue(Slice3dParams{ .B = @intCast(B), .L_src = @intCast(L_src), .L_dst = @intCast(L_dst), .D = @intCast(D) }, 2);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, L_src, L_dst, D, diag);
+    }
+
+    pub fn addColYEmb(self: *Engine, col_emb: metal.Buffer, y_emb: metal.Buffer, G: usize, T: usize, n_train: usize, E: usize, diag: *metal.Diag) !void {
+        const total = G * n_train * E;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const ce = col_emb.slice(f32);
+            const ye = y_emb.slice(f32);
+            for (0..G) |g| {
+                for (0..n_train) |r| {
+                    const off = (g * T + r) * E;
+                    const yoff = r * E;
+                    for (0..E) |e| ce[off + e] += ye[yoff + e];
+                }
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_add_col_y_emb);
+        enc.setBuffer(col_emb, 0, 0);
+        enc.setBuffer(y_emb, 0, 1);
+        enc.setValue(AddColYParams{ .G = @intCast(G), .T = @intCast(T), .n_train = @intCast(n_train), .E = @intCast(E) }, 2);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, G, T, n_train, E, diag);
+    }
+
+    pub fn colToRowCls(self: *Engine, col_emb: metal.Buffer, cls_tokens: metal.Buffer, row_in: metal.Buffer, G: usize, T: usize, n_cls: usize, E: usize, diag: *metal.Diag) !void {
+        const L_row = n_cls + G;
+        const total = T * L_row * E;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const ce = col_emb.slice(f32);
+            const cls = cls_tokens.slice(f32);
+            const rd = row_in.slice(f32);
+            for (0..T) |r| {
+                const rbase = r * L_row * E;
+                @memcpy(rd[rbase .. rbase + n_cls * E], cls[0 .. n_cls * E]);
+                for (0..G) |g| {
+                    const src_off = (g * T + r) * E;
+                    const dst_off = rbase + (n_cls + g) * E;
+                    @memcpy(rd[dst_off .. dst_off + E], ce[src_off .. src_off + E]);
+                }
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_col_to_row_cls);
+        enc.setBuffer(col_emb, 0, 0);
+        enc.setBuffer(cls_tokens, 0, 1);
+        enc.setBuffer(row_in, 0, 2);
+        enc.setValue(ColToRowParams{ .G = @intCast(G), .T = @intCast(T), .n_cls = @intCast(n_cls), .E = @intCast(E) }, 3);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, G, T, n_cls, E, diag);
+    }
+
+    pub fn assembleTabPfnV26(
+        self: *Engine,
+        thinking: metal.Buffer,
+        feat_emb: metal.Buffer,
+        col_pos: metal.Buffer,
+        y_emb: metal.Buffer,
+        x_rce: metal.Buffer,
+        T_think: usize,
+        Ri: usize,
+        G: usize,
+        E: usize,
+        diag: *metal.Diag,
+    ) !void {
+        const C_tot = G + 1;
+        const R = T_think + Ri;
+        const total = R * C_tot * E;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const th = thinking.slice(f32);
+            const fe = feat_emb.slice(f32);
+            const cp = col_pos.slice(f32);
+            const ye = y_emb.slice(f32);
+            const dst = x_rce.slice(f32);
+            for (0..T_think) |t| {
+                const tr_vec = th[t * E .. (t + 1) * E];
+                for (0..C_tot) |c| {
+                    @memcpy(dst[(t * C_tot + c) * E .. (t * C_tot + c + 1) * E], tr_vec);
+                }
+            }
+            for (0..Ri) |r| {
+                const dst_r = T_think + r;
+                for (0..G) |g| {
+                    const out_s = dst[(dst_r * C_tot + g) * E .. (dst_r * C_tot + g + 1) * E];
+                    const in_s = fe[(r * G + g) * E .. (r * G + g + 1) * E];
+                    const cp_s = cp[g * E .. (g + 1) * E];
+                    for (0..E) |e| out_s[e] = in_s[e] + cp_s[e];
+                }
+                @memcpy(dst[(dst_r * C_tot + G) * E .. (dst_r * C_tot + G + 1) * E], ye[r * E .. (r + 1) * E]);
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_assemble_tabpfn_v26);
+        enc.setBuffer(thinking, 0, 0);
+        enc.setBuffer(feat_emb, 0, 1);
+        enc.setBuffer(col_pos, 0, 2);
+        enc.setBuffer(y_emb, 0, 3);
+        enc.setBuffer(x_rce, 0, 4);
+        enc.setValue(TabPfnV26AssembleParams{ .T_think = @intCast(T_think), .Ri = @intCast(Ri), .G = @intCast(G), .E = @intCast(E) }, 5);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, T_think, Ri, G, E, diag);
+    }
+
+    pub fn extractColSlice(
+        self: *Engine,
+        src: metal.Buffer,
+        dst: metal.Buffer,
+        r_off: usize,
+        n_rows: usize,
+        C_tot: usize,
+        col_idx: usize,
+        E: usize,
+        diag: *metal.Diag,
+    ) !void {
+        const total = n_rows * E;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = src.slice(f32);
+            const d = dst.slice(f32);
+            for (0..n_rows) |r| {
+                const ri = r_off + r;
+                @memcpy(d[r * E .. (r + 1) * E], s[(ri * C_tot + col_idx) * E .. (ri * C_tot + col_idx + 1) * E]);
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_extract_col_slice);
+        enc.setBuffer(src, 0, 0);
+        enc.setBuffer(dst, 0, 1);
+        enc.setValue(ExtractColParams{ .r_off = @intCast(r_off), .n_rows = @intCast(n_rows), .C_tot = @intCast(C_tot), .col_idx = @intCast(col_idx), .E = @intCast(E) }, 2);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, r_off, n_rows, C_tot, E, diag);
     }
 
     pub fn split3dTokens(self: *Engine, src: metal.Buffer, a: metal.Buffer, b: metal.Buffer, B: usize, La: usize, Lb: usize, D: usize, diag: *metal.Diag) !void {
@@ -3136,5 +3473,256 @@ test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
             try std.testing.expectEqual(fv_c.slice(f32)[i], fv_g.slice(f32)[i]);
             try std.testing.expect(@abs(fq_c.slice(f32)[i] - fq_g.slice(f32)[i]) < 1e-5);
         }
+    }
+
+    // Phase 5: MPP FlashAttention-2 (f32 & f16 out), GQA, non-multiple, k_limit, short-seq f16out
+    for ([_]usize{ 16, 32, 64, 128 }) |hd| {
+        const sB: usize = 1;
+        const sLq: usize = 37;
+        const sLk: usize = 53;
+        const sHq: usize = 8;
+        const sHkv: usize = 2;
+        const k_lim: usize = 42;
+        const nq_tot = sB * sLq * sHq * hd;
+        const nk_tot = sB * sLk * sHkv * hd;
+        const p5_qc = try cpu.allocF32(nq_tot, &diag);
+        defer p5_qc.deinit();
+        const p5_kc = try cpu.allocF32(nk_tot, &diag);
+        defer p5_kc.deinit();
+        const p5_vc = try cpu.allocF32(nk_tot, &diag);
+        defer p5_vc.deinit();
+        const p5_oc = try cpu.allocF32(nq_tot, &diag);
+        defer p5_oc.deinit();
+        const p5_qh = try gpu_f16.allocF32(nq_tot, &diag);
+        defer p5_qh.deinit();
+        const p5_kh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer p5_kh.deinit();
+        const p5_vh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer p5_vh.deinit();
+        const p5_o32 = try gpu_f16.allocF32(nq_tot, &diag);
+        defer p5_o32.deinit();
+        const p5_o16 = try gpu_f16.allocActUninit(nq_tot, &diag);
+        defer p5_o16.deinit();
+        for (0..nq_tot) |i| {
+            const val = (rand.float(f32) - 0.5) * 1.5;
+            p5_qc.slice(f32)[i] = val;
+            p5_qh.slice(f32)[i] = val;
+        }
+        for (0..nk_tot) |i| {
+            const kv = (rand.float(f32) - 0.5) * 1.5;
+            const vv = (rand.float(f32) - 0.5) * 1.5;
+            p5_kc.slice(f32)[i] = kv;
+            p5_kh.slice(f32)[i] = kv;
+            p5_vc.slice(f32)[i] = vv;
+            p5_vh.slice(f32)[i] = vv;
+        }
+        const sc_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        try cpu.sdpaBatched(p5_qc, p5_kc, p5_vc, p5_oc, sB, sLq, sLk, sHq, sHkv, hd, sc_val, k_lim, &diag);
+        try gpu_f16.sdpaBatched(p5_qh, p5_kh, p5_vh, p5_o32, sB, sLq, sLk, sHq, sHkv, hd, sc_val, k_lim, &diag);
+        try gpu_f16.sdpaBatchedActOut(p5_qh, p5_kh, p5_vh, p5_o16, sB, sLq, sLk, sHq, sHkv, hd, sc_val, k_lim, &diag);
+        try gpu_f16.sync(&diag);
+        for (0..nq_tot) |i| {
+            const ref = p5_oc.slice(f32)[i];
+            try std.testing.expect(@abs(ref - p5_o32.slice(f32)[i]) < 5e-3);
+            const h_val: f32 = @floatCast(@as(f16, @bitCast(p5_o16.slice(u16)[i])));
+            try std.testing.expect(@abs(ref - h_val) < 5e-3);
+        }
+    }
+
+    // Phase 5: short-seq sdpa_batched_f16out
+    {
+        const sB: usize = 2;
+        const sLq: usize = 4;
+        const sLk: usize = 12;
+        const sHq: usize = 4;
+        const sHkv: usize = 2;
+        const hd: usize = 32;
+        const nq_tot = sB * sLq * sHq * hd;
+        const nk_tot = sB * sLk * sHkv * hd;
+        const ss_qc = try cpu.allocF32(nq_tot, &diag);
+        defer ss_qc.deinit();
+        const ss_kc = try cpu.allocF32(nk_tot, &diag);
+        defer ss_kc.deinit();
+        const ss_vc = try cpu.allocF32(nk_tot, &diag);
+        defer ss_vc.deinit();
+        const ss_oc = try cpu.allocF32(nq_tot, &diag);
+        defer ss_oc.deinit();
+        const ss_qh = try gpu_f16.allocF32(nq_tot, &diag);
+        defer ss_qh.deinit();
+        const ss_kh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer ss_kh.deinit();
+        const ss_vh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer ss_vh.deinit();
+        const ss_oh = try gpu_f16.allocActUninit(nq_tot, &diag);
+        defer ss_oh.deinit();
+        for (0..nq_tot) |i| {
+            const v = (rand.float(f32) - 0.5) * 1.5;
+            ss_qc.slice(f32)[i] = v;
+            ss_qh.slice(f32)[i] = v;
+        }
+        for (0..nk_tot) |i| {
+            const kv = (rand.float(f32) - 0.5) * 1.5;
+            const vv = (rand.float(f32) - 0.5) * 1.5;
+            ss_kc.slice(f32)[i] = kv;
+            ss_kh.slice(f32)[i] = kv;
+            ss_vc.slice(f32)[i] = vv;
+            ss_vh.slice(f32)[i] = vv;
+        }
+        const sc_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        try cpu.sdpaBatched(ss_qc, ss_kc, ss_vc, ss_oc, sB, sLq, sLk, sHq, sHkv, hd, sc_val, 0, &diag);
+        try gpu_f16.sdpaBatchedActOut(ss_qh, ss_kh, ss_vh, ss_oh, sB, sLq, sLk, sHq, sHkv, hd, sc_val, 0, &diag);
+        try gpu_f16.sync(&diag);
+        for (0..nq_tot) |i| {
+            const h_val: f32 = @floatCast(@as(f16, @bitCast(ss_oh.slice(u16)[i])));
+            try std.testing.expect(@abs(ss_oc.slice(f32)[i] - h_val) < 5e-3);
+        }
+    }
+
+    // Phase 5: concat3dTokensAct, slice3dPrefixAct, addColYEmb, colToRowCls, assembleTabPfnV26, extractColSlice
+    {
+        const p5B: usize = 2;
+        const p5_la: usize = 3;
+        const p5_lb: usize = 5;
+        const p5D: usize = 8;
+        const p5_ac = try cpu.allocF32(p5B * p5_la * p5D, &diag);
+        defer p5_ac.deinit();
+        const p5_bc = try cpu.allocF32(p5B * p5_lb * p5D, &diag);
+        defer p5_bc.deinit();
+        const p5_dc = try cpu.allocF32(p5B * (p5_la + p5_lb) * p5D, &diag);
+        defer p5_dc.deinit();
+        const p5_sc = try cpu.allocF32(p5B * p5_la * p5D, &diag);
+        defer p5_sc.deinit();
+        const p5_ah = try gpu_f16.allocActUninit(p5B * p5_la * p5D, &diag);
+        defer p5_ah.deinit();
+        const p5_bh = try gpu_f16.allocActUninit(p5B * p5_lb * p5D, &diag);
+        defer p5_bh.deinit();
+        const p5_dh = try gpu_f16.allocActUninit(p5B * (p5_la + p5_lb) * p5D, &diag);
+        defer p5_dh.deinit();
+        const p5_sh = try gpu_f16.allocActUninit(p5B * p5_la * p5D, &diag);
+        defer p5_sh.deinit();
+        for (0..p5B * p5_la * p5D) |i| {
+            const v = (rand.float(f32) - 0.5) * 2.0;
+            p5_ac.slice(f32)[i] = v;
+            p5_ah.slice(u16)[i] = @bitCast(@as(f16, @floatCast(v)));
+        }
+        for (0..p5B * p5_lb * p5D) |i| {
+            const v = (rand.float(f32) - 0.5) * 2.0;
+            p5_bc.slice(f32)[i] = v;
+            p5_bh.slice(u16)[i] = @bitCast(@as(f16, @floatCast(v)));
+        }
+        try cpu.concat3dTokens(p5_ac, p5_bc, p5_dc, p5B, p5_la, p5_lb, p5D, &diag);
+        try cpu.slice3dPrefix(p5_dc, p5_sc, p5B, p5_la + p5_lb, p5_la, p5D, &diag);
+        try gpu_f16.concat3dTokensAct(p5_ah, p5_bh, p5_dh, p5B, p5_la, p5_lb, p5D, &diag);
+        try gpu_f16.slice3dPrefixAct(p5_dh, p5_sh, p5B, p5_la + p5_lb, p5_la, p5D, &diag);
+        try gpu_f16.sync(&diag);
+        for (0..p5B * (p5_la + p5_lb) * p5D) |i| {
+            const h_val: f32 = @floatCast(@as(f16, @bitCast(p5_dh.slice(u16)[i])));
+            try std.testing.expect(@abs(p5_dc.slice(f32)[i] - h_val) < 5e-3);
+        }
+        for (0..p5B * p5_la * p5D) |i| {
+            const h_val: f32 = @floatCast(@as(f16, @bitCast(p5_sh.slice(u16)[i])));
+            try std.testing.expect(@abs(p5_sc.slice(f32)[i] - h_val) < 5e-3);
+        }
+
+        // addColYEmb + colToRowCls
+        const p5_g: usize = 3;
+        const p5_t: usize = 5;
+        const p5_ntr: usize = 3;
+        const p5_ncls: usize = 2;
+        const p5_e: usize = 4;
+        const col_c = try cpu.allocF32(p5_g * p5_t * p5_e, &diag);
+        defer col_c.deinit();
+        const col_g = try gpu.allocF32(p5_g * p5_t * p5_e, &diag);
+        defer col_g.deinit();
+        const ye_c = try cpu.allocF32(p5_ntr * p5_e, &diag);
+        defer ye_c.deinit();
+        const ye_g = try gpu.allocF32(p5_ntr * p5_e, &diag);
+        defer ye_g.deinit();
+        const cls_c = try cpu.allocF32(p5_ncls * p5_e, &diag);
+        defer cls_c.deinit();
+        const cls_g = try gpu.allocF32(p5_ncls * p5_e, &diag);
+        defer cls_g.deinit();
+        const row_c = try cpu.allocF32(p5_t * (p5_ncls + p5_g) * p5_e, &diag);
+        defer row_c.deinit();
+        const row_g = try gpu.allocF32(p5_t * (p5_ncls + p5_g) * p5_e, &diag);
+        defer row_g.deinit();
+        for (0..p5_g * p5_t * p5_e) |i| {
+            const v = rand.float(f32);
+            col_c.slice(f32)[i] = v;
+            col_g.slice(f32)[i] = v;
+        }
+        for (0..p5_ntr * p5_e) |i| {
+            const v = rand.float(f32);
+            ye_c.slice(f32)[i] = v;
+            ye_g.slice(f32)[i] = v;
+        }
+        for (0..p5_ncls * p5_e) |i| {
+            const v = rand.float(f32);
+            cls_c.slice(f32)[i] = v;
+            cls_g.slice(f32)[i] = v;
+        }
+        try cpu.addColYEmb(col_c, ye_c, p5_g, p5_t, p5_ntr, p5_e, &diag);
+        try gpu.addColYEmb(col_g, ye_g, p5_g, p5_t, p5_ntr, p5_e, &diag);
+        try cpu.colToRowCls(col_c, cls_c, row_c, p5_g, p5_t, p5_ncls, p5_e, &diag);
+        try gpu.colToRowCls(col_g, cls_g, row_g, p5_g, p5_t, p5_ncls, p5_e, &diag);
+        try gpu.sync(&diag);
+        for (0..p5_g * p5_t * p5_e) |i| try std.testing.expect(@abs(col_c.slice(f32)[i] - col_g.slice(f32)[i]) < 1e-6);
+        for (0..p5_t * (p5_ncls + p5_g) * p5_e) |i| try std.testing.expectEqual(row_c.slice(f32)[i], row_g.slice(f32)[i]);
+
+        // assembleTabPfnV26 + extractColSlice
+        const p5_tth: usize = 2;
+        const p5_ri: usize = 4;
+        const p5_ctot = p5_g + 1;
+        const th_c = try cpu.allocF32(p5_tth * p5_e, &diag);
+        defer th_c.deinit();
+        const th_g = try gpu.allocF32(p5_tth * p5_e, &diag);
+        defer th_g.deinit();
+        const fe_c = try cpu.allocF32(p5_ri * p5_g * p5_e, &diag);
+        defer fe_c.deinit();
+        const fe_g = try gpu.allocF32(p5_ri * p5_g * p5_e, &diag);
+        defer fe_g.deinit();
+        const cp_c = try cpu.allocF32(p5_g * p5_e, &diag);
+        defer cp_c.deinit();
+        const cp_g = try gpu.allocF32(p5_g * p5_e, &diag);
+        defer cp_g.deinit();
+        const vy_c = try cpu.allocF32(p5_ri * p5_e, &diag);
+        defer vy_c.deinit();
+        const vy_g = try gpu.allocF32(p5_ri * p5_e, &diag);
+        defer vy_g.deinit();
+        const xr_c = try cpu.allocF32((p5_tth + p5_ri) * p5_ctot * p5_e, &diag);
+        defer xr_c.deinit();
+        const xr_g = try gpu.allocF32((p5_tth + p5_ri) * p5_ctot * p5_e, &diag);
+        defer xr_g.deinit();
+        const ex_c = try cpu.allocF32(2 * p5_e, &diag);
+        defer ex_c.deinit();
+        const ex_g = try gpu.allocF32(2 * p5_e, &diag);
+        defer ex_g.deinit();
+        for (0..p5_tth * p5_e) |i| {
+            const v = rand.float(f32);
+            th_c.slice(f32)[i] = v;
+            th_g.slice(f32)[i] = v;
+        }
+        for (0..p5_ri * p5_g * p5_e) |i| {
+            const v = rand.float(f32);
+            fe_c.slice(f32)[i] = v;
+            fe_g.slice(f32)[i] = v;
+        }
+        for (0..p5_g * p5_e) |i| {
+            const v = rand.float(f32);
+            cp_c.slice(f32)[i] = v;
+            cp_g.slice(f32)[i] = v;
+        }
+        for (0..p5_ri * p5_e) |i| {
+            const v = rand.float(f32);
+            vy_c.slice(f32)[i] = v;
+            vy_g.slice(f32)[i] = v;
+        }
+        try cpu.assembleTabPfnV26(th_c, fe_c, cp_c, vy_c, xr_c, p5_tth, p5_ri, p5_g, p5_e, &diag);
+        try gpu.assembleTabPfnV26(th_g, fe_g, cp_g, vy_g, xr_g, p5_tth, p5_ri, p5_g, p5_e, &diag);
+        try cpu.extractColSlice(xr_c, ex_c, p5_tth + 2, 2, p5_ctot, p5_g, p5_e, &diag);
+        try gpu.extractColSlice(xr_g, ex_g, p5_tth + 2, 2, p5_ctot, p5_g, p5_e, &diag);
+        try gpu.sync(&diag);
+        for (0..(p5_tth + p5_ri) * p5_ctot * p5_e) |i| try std.testing.expect(@abs(xr_c.slice(f32)[i] - xr_g.slice(f32)[i]) < 1e-6);
+        for (0..2 * p5_e) |i| try std.testing.expectEqual(ex_c.slice(f32)[i], ex_g.slice(f32)[i]);
     }
 }

@@ -581,132 +581,88 @@ pub const Model = struct {
 
         const col_emb = try eng.allocF32Uninit(C * T * E, diag);
         defer col_emb.deinit();
-        {
-            const tmp_emb = try eng.allocF32Uninit(C * T * E, diag);
-            defer tmp_emb.deinit();
-            try eng.linear(fourier_in, self.x_fourier_lin, tmp_emb, C * T, false, diag);
-            try eng.linear(meta_in, self.x_meta_lin, tmp_emb, C * T, true, diag);
-            try eng.layerNorm(tmp_emb, self.x_ln.w, self.x_ln.b, col_emb, C * T, E, LN_EPS, diag);
-            try eng.sync(diag);
-        }
+        const tmp_emb = try eng.allocF32Uninit(C * T * E, diag);
+        defer tmp_emb.deinit();
+        try eng.linear(fourier_in, self.x_fourier_lin, tmp_emb, C * T, false, diag);
+        try eng.linear(meta_in, self.x_meta_lin, tmp_emb, C * T, true, diag);
+        try eng.layerNorm(tmp_emb, self.x_ln.w, self.x_ln.b, col_emb, C * T, E, LN_EPS, diag);
 
         // Clean y_train (impute NaN/Inf with train mean; ceil for multiclass)
         const y_clean = try self.allocator.alloc(f32, n_train);
         defer self.allocator.free(y_clean);
         imputeTarget(y_train[0..n_train], task, y_clean);
 
-        // Add col_y_layernorm(col_y_encoder(y_clean)) to train rows [0..n_train] of all C columns
-        {
-            const y_emb = try self.allocator.alloc(f32, n_train * E);
-            defer self.allocator.free(y_emb);
-            self.computeTargetEmb(y_clean, task, false, y_emb);
-            const ce = col_emb.slice(f32);
-            for (0..C) |c| {
-                for (0..n_train) |r| {
-                    const off = (c * T + r) * E;
-                    const yoff = r * E;
-                    for (0..E) |e| ce[off + e] += y_emb[yoff + e];
-                }
-            }
-        }
+        // Precompute target embeddings on CPU -> ZERO mid-forward GPU syncs!
+        const col_y_buf = try eng.allocF32Uninit(n_train * E, diag);
+        defer col_y_buf.deinit();
+        self.computeTargetEmb(y_clean, task, false, col_y_buf.slice(f32)[0 .. n_train * E]);
+        try eng.addColYEmb(col_emb, col_y_buf, C, T, n_train, E, diag);
 
-        // ====================================================================
+        const icl_y_buf = try eng.allocF32Uninit(n_train * D_icl, diag);
+        defer icl_y_buf.deinit();
+        self.computeTargetEmb(y_clean, task, true, icl_y_buf.slice(f32)[0 .. n_train * D_icl]);
+
         // Stage 1: FeatureDistributionEmbedder (3 ISAB blocks, B=C, seq=T, E=128)
-        // ====================================================================
-        {
-            const num_inds = self.cfg.dist_num_inds;
-            const d_sc = try BlockScratch.init(eng, C, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.dist_num_heads, E * self.cfg.ff_factor, false, diag);
-            defer d_sc.deinit();
-            d_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
-            const ind_buf = try eng.allocF32Uninit(C * num_inds * E, diag);
-            defer ind_buf.deinit();
-            const hidden_buf = try eng.allocF32Uninit(C * num_inds * E, diag);
-            defer hidden_buf.deinit();
-            const src_train = try eng.allocF32Uninit(C * n_train * E, diag);
-            defer src_train.deinit();
+        const num_inds = self.cfg.dist_num_inds;
+        const d_sc = try BlockScratch.init(eng, C, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.dist_num_heads, E * self.cfg.ff_factor, false, diag);
+        defer d_sc.deinit();
+        d_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
+        const ind_buf = try eng.allocF32Uninit(C * num_inds * E, diag);
+        defer ind_buf.deinit();
+        const hidden_buf = try eng.allocF32Uninit(C * num_inds * E, diag);
+        defer hidden_buf.deinit();
+        const src_train = try eng.allocF32Uninit(C * n_train * E, diag);
+        defer src_train.deinit();
 
-            for (self.dist_layers) |layer| {
-                try eng.broadcastRows(layer.ind_vectors, ind_buf, C, num_inds, E, diag);
-                try eng.slice3dPrefix(col_emb, src_train, C, T, n_train, E, diag);
-                try runCrossAttnBlock(eng, layer.blk1, ind_buf, src_train, hidden_buf, C, num_inds, n_train, E, self.cfg.dist_num_heads, &d_sc, diag);
-                try runCrossAttnBlock(eng, layer.blk2, col_emb, hidden_buf, col_emb, C, T, num_inds, E, self.cfg.dist_num_heads, &d_sc, diag);
-            }
-            try eng.sync(diag);
+        for (self.dist_layers) |layer| {
+            try eng.broadcastRows(layer.ind_vectors, ind_buf, C, num_inds, E, diag);
+            try eng.slice3dPrefix(col_emb, src_train, C, T, n_train, E, diag);
+            try runCrossAttnBlock(eng, layer.blk1, ind_buf, src_train, hidden_buf, C, num_inds, n_train, E, self.cfg.dist_num_heads, &d_sc, diag);
+            try runCrossAttnBlock(eng, layer.blk2, col_emb, hidden_buf, col_emb, C, T, num_inds, E, self.cfg.dist_num_heads, &d_sc, diag);
         }
 
-        // ====================================================================
         // Stage 2: ColumnAggregator (B=T, seq=n_cls+C, E=128, RoPE + QK-Norm)
-        // ====================================================================
         const L_agg = n_cls + C;
         const agg_in = try eng.allocF32Uninit(T * L_agg * E, diag);
         defer agg_in.deinit();
-        {
-            const cls_src = self.agg_cls_tokens.slice(f32)[0 .. n_cls * E];
-            const ce = col_emb.slice(f32);
-            const ad = agg_in.slice(f32);
-            for (0..T) |r| {
-                const rbase = r * L_agg * E;
-                @memcpy(ad[rbase .. rbase + n_cls * E], cls_src);
-                for (0..C) |c| {
-                    const src_off = (c * T + r) * E;
-                    const dst_off = rbase + (n_cls + c) * E;
-                    @memcpy(ad[dst_off .. dst_off + E], ce[src_off .. src_off + E]);
-                }
-            }
-        }
+        try eng.colToRowCls(col_emb, self.agg_cls_tokens, agg_in, C, T, n_cls, E, diag);
 
         const icl_x = try eng.allocF32Uninit(T * D_icl, diag);
         defer icl_x.deinit();
-        {
-            const a_sc = try BlockScratch.init(eng, T, L_agg, L_agg, 0, E, self.cfg.agg_num_heads, E * self.cfg.ff_factor, true, diag);
-            defer a_sc.deinit();
+        const a_sc = try BlockScratch.init(eng, T, L_agg, L_agg, 0, E, self.cfg.agg_num_heads, E * self.cfg.ff_factor, true, diag);
+        defer a_sc.deinit();
 
-            for (self.agg_blocks[0 .. self.cfg.agg_num_blocks - 1]) |blk| {
-                try runAggBlock(eng, blk, agg_in, null, agg_in, T, L_agg, L_agg, E, self.cfg.agg_num_heads, self.cfg.agg_rope_base, &a_sc, diag);
-            }
-
-            // Last block: Q = CLS [T, n_cls, E], KV = full agg_in [T, L_agg, E]
-            const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
-            defer cls_q.deinit();
-            try eng.slice3dPrefix(agg_in, cls_q, T, L_agg, n_cls, E, diag);
-            try runAggBlock(eng, self.agg_blocks[self.cfg.agg_num_blocks - 1], cls_q, agg_in, cls_q, T, n_cls, L_agg, E, self.cfg.agg_num_heads, self.cfg.agg_rope_base, &a_sc, diag);
-            try eng.rmsNorm(cls_q, self.agg_out_ln, icl_x, T * n_cls, E, RMS_EPS, diag);
-            try eng.sync(diag);
+        for (self.agg_blocks[0 .. self.cfg.agg_num_blocks - 1]) |blk| {
+            try runAggBlock(eng, blk, agg_in, null, agg_in, T, L_agg, L_agg, E, self.cfg.agg_num_heads, self.cfg.agg_rope_base, &a_sc, diag);
         }
 
-        // ====================================================================
+        // Last block: Q = CLS [T, n_cls, E], KV = full agg_in [T, L_agg, E]
+        const cls_q = try eng.allocF32Uninit(T * n_cls * E, diag);
+        defer cls_q.deinit();
+        try eng.slice3dPrefix(agg_in, cls_q, T, L_agg, n_cls, E, diag);
+        try runAggBlock(eng, self.agg_blocks[self.cfg.agg_num_blocks - 1], cls_q, agg_in, cls_q, T, n_cls, L_agg, E, self.cfg.agg_num_heads, self.cfg.agg_rope_base, &a_sc, diag);
+        try eng.rmsNorm(cls_q, self.agg_out_ln, icl_x, T * n_cls, E, RMS_EPS, diag);
+
         // Stage 3: ICL Transformer (24 blocks, B=1, seq=T, D_icl=1024, H=16, test Hkv=1)
-        // ====================================================================
-        {
-            const y_icl = try self.allocator.alloc(f32, n_train * D_icl);
-            defer self.allocator.free(y_icl);
-            self.computeTargetEmb(y_clean, task, true, y_icl);
-            const ix = icl_x.slice(f32);
-            for (0..n_train * D_icl) |i| ix[i] += y_icl[i];
+        try eng.addScaled(icl_x, icl_y_buf, n_train * D_icl, 1.0, diag);
+
+        const H_icl = self.cfg.icl_num_heads;
+        const D_h = D_icl / H_icl;
+        const H_kv_test = self.cfg.icl_num_kv_heads_test;
+        const i_sc = try BlockScratch.init(eng, 1, T, n_train, T, D_icl, H_icl, D_icl * self.cfg.ff_factor, false, diag);
+        defer i_sc.deinit();
+        i_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
+        const k_test_kv = try eng.allocF32Uninit(n_train * H_kv_test * D_h, diag);
+        defer k_test_kv.deinit();
+        const v_test_kv = try eng.allocF32Uninit(n_train * H_kv_test * D_h, diag);
+        defer v_test_kv.deinit();
+
+        for (self.icl_blocks) |blk| {
+            try runIclBlock(eng, blk, icl_x, T, n_train, D_icl, H_icl, H_kv_test, k_test_kv, v_test_kv, &i_sc, diag);
         }
+        try eng.rmsNorm(icl_x, self.output_norm, icl_x, T, D_icl, RMS_EPS, diag);
 
-        {
-            const H_icl = self.cfg.icl_num_heads;
-            const D_h = D_icl / H_icl;
-            const H_kv_test = self.cfg.icl_num_kv_heads_test;
-            const i_sc = try BlockScratch.init(eng, 1, T, n_train, T, D_icl, H_icl, D_icl * self.cfg.ff_factor, false, diag);
-            defer i_sc.deinit();
-            i_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
-            const k_test_kv = try eng.allocF32Uninit(n_train * H_kv_test * D_h, diag);
-            defer k_test_kv.deinit();
-            const v_test_kv = try eng.allocF32Uninit(n_train * H_kv_test * D_h, diag);
-            defer v_test_kv.deinit();
-
-            for (self.icl_blocks) |blk| {
-                try runIclBlock(eng, blk, icl_x, T, n_train, D_icl, H_icl, H_kv_test, k_test_kv, v_test_kv, &i_sc, diag);
-            }
-            try eng.rmsNorm(icl_x, self.output_norm, icl_x, T, D_icl, RMS_EPS, diag);
-            try eng.sync(diag);
-        }
-
-        // ====================================================================
-        // Stage 4: Unified MultiTaskHeads
-        // ====================================================================
+        // Stage 4: Unified MultiTaskHeads (still inside the same single command buffer!)
         const out_dim = self.outDim(task);
         const result = try self.allocator.alloc(f32, n_test * out_dim);
 
@@ -714,7 +670,11 @@ pub const Model = struct {
             const test_emb = icl_x.sub(n_train * D_icl * @sizeOf(f32), n_test * D_icl * @sizeOf(f32));
             const h_buf = try eng.allocF32Uninit(n_test * D_icl, diag);
             defer h_buf.deinit();
-            try runPreHeadMlp(eng, self.mlp_reg, test_emb, h_buf, n_test, D_icl, D_icl * self.cfg.ff_factor, diag);
+            const pre_norm_buf = try eng.allocActUninit(n_test * D_icl, diag);
+            defer pre_norm_buf.deinit();
+            const pre_hid_buf = try eng.allocActUninit(n_test * D_icl * self.cfg.ff_factor, diag);
+            defer pre_hid_buf.deinit();
+            try runPreHeadMlp(eng, self.mlp_reg, test_emb, h_buf, pre_norm_buf, pre_hid_buf, n_test, D_icl, diag);
 
             const logits_buf = try eng.allocF32Uninit(n_test * out_dim, diag);
             defer logits_buf.deinit();
@@ -727,7 +687,11 @@ pub const Model = struct {
             // Multiclass: ManyClassDecoder
             const all_h = try eng.allocF32Uninit(T * D_icl, diag);
             defer all_h.deinit();
-            try runPreHeadMlp(eng, self.mlp_cls, icl_x, all_h, T, D_icl, D_icl * self.cfg.ff_factor, diag);
+            const pre_norm_buf = try eng.allocActUninit(T * D_icl, diag);
+            defer pre_norm_buf.deinit();
+            const pre_hid_buf = try eng.allocActUninit(T * D_icl * self.cfg.ff_factor, diag);
+            defer pre_hid_buf.deinit();
+            try runPreHeadMlp(eng, self.mlp_cls, icl_x, all_h, pre_norm_buf, pre_hid_buf, T, D_icl, diag);
 
             const H_dec = self.cfg.decoder_num_heads;
             const D_dec = self.cfg.decoder_head_dim;
@@ -743,17 +707,29 @@ pub const Model = struct {
             try eng.linear(train_h, self.dec_k_proj, k_dec, n_train, false, diag);
             try eng.linear(test_h, self.dec_q_proj, q_dec, n_test, false, diag);
 
+            var ss_in_opt: ?metal.Buffer = null;
+            var ss_bh_opt: ?metal.Buffer = null;
+            var ss_bo_opt: ?metal.Buffer = null;
+            var ss_qh_opt: ?metal.Buffer = null;
+            var ss_qo_opt: ?metal.Buffer = null;
+            defer {
+                if (ss_in_opt) |b| b.deinit();
+                if (ss_bh_opt) |b| b.deinit();
+                if (ss_bo_opt) |b| b.deinit();
+                if (ss_qh_opt) |b| b.deinit();
+                if (ss_qo_opt) |b| b.deinit();
+            }
             if (self.dec_ssmax) |ss| {
                 const ss_in = try eng.allocF32(1, diag);
-                defer ss_in.deinit();
+                ss_in_opt = ss_in;
                 const ss_bh = try eng.allocF32Uninit(64, diag);
-                defer ss_bh.deinit();
+                ss_bh_opt = ss_bh;
                 const ss_bo = try eng.allocF32Uninit(E_dec, diag);
-                defer ss_bo.deinit();
+                ss_bo_opt = ss_bo;
                 const ss_qh = try eng.allocF32Uninit(n_test * H_dec * 64, diag);
-                defer ss_qh.deinit();
+                ss_qh_opt = ss_qh;
                 const ss_qo = try eng.allocF32Uninit(n_test * E_dec, diag);
-                defer ss_qo.deinit();
+                ss_qo_opt = ss_qo;
 
                 ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
                 try eng.linearGelu(ss_in, ss.base_fc1, ss_bh, 1, diag);
@@ -762,7 +738,6 @@ pub const Model = struct {
                 try eng.linearGelu(q_dec, ss.query_fc1, ss_qh, n_test * H_dec, diag);
                 try eng.linear(ss_qh, ss.query_fc2, ss_qo, n_test * H_dec, false, diag);
                 try eng.qassmaxApply(q_dec, ss_bo, ss_qo, n_test, H_dec, D_dec, diag);
-                try eng.sync(diag);
             }
 
             // Determine num_present_classes from y_train (raw finite targets)
@@ -775,7 +750,7 @@ pub const Model = struct {
             }
             const num_present: usize = @min(self.cfg.max_num_classes, @as(usize, @intCast(max_cls + 1)));
 
-            // Run _class_attention in chunks of D_dec=64 classes using GQA sdpaBatched (Hq=6, Hkv=1, D=64)!
+            // Run _class_attention in chunks of D_dec=64 classes (1 sync total when num_present <= 64!)
             @memset(result, 0.0);
             const v_chunk = try eng.allocF32Uninit(n_train * D_dec, diag);
             defer v_chunk.deinit();
@@ -796,8 +771,6 @@ pub const Model = struct {
                         vs[r * D_dec + @as(usize, @intCast(ci)) - first_cls] = 1.0;
                     }
                 }
-                // Wait: K_dec has H_dec=6 heads, while V_chunk is identical across all 6 heads!
-                // Expand V_chunk to [n_train, H_dec, D_dec] so Hq=Hkv=6 matches K_dec's 6 heads.
                 const v_exp = try eng.allocF32Uninit(n_train * H_dec * D_dec, diag);
                 defer v_exp.deinit();
                 {
@@ -1129,7 +1102,7 @@ const BlockScratch = struct {
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
             .qkv_tmp = try eng.allocF32Uninit(qkv_n, diag),
-            .attn_out = try eng.allocF32Uninit(q_n, diag),
+            .attn_out = try eng.allocActUninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
             .ff_norm = try eng.allocActUninit(q_n, diag),
             .ff_hid = try eng.allocActUninit(B * max_lq * d_ff, diag),
@@ -1203,9 +1176,9 @@ fn runCrossAttnBlock(
     }
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
+    try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
+    try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
@@ -1252,9 +1225,9 @@ fn runAggBlock(
     try eng.rmsNorm(sc.k, blk.k_norm, sc.k, nkv * nhead, D, RMS_EPS, diag);
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
+    try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
+    try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
@@ -1293,39 +1266,34 @@ fn runIclBlock(
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
     if (n_kv_test < nhead and n_test > 0) {
+        const aes = eng.actElemSize();
         // Train rows: full MHA (Hq = Hkv = nhead)
         const q_tr = sc.q.sub(0, n_train * E * @sizeOf(f32));
-        const o_tr = sc.attn_out.sub(0, n_train * E * @sizeOf(f32));
-        try eng.sdpaBatched(q_tr, sc.k, sc.v, o_tr, 1, n_train, n_train, nhead, nhead, D, scale, 0, diag);
+        const o_tr = sc.attn_out.sub(0, n_train * E * aes);
+        try eng.sdpaBatchedActOut(q_tr, sc.k, sc.v, o_tr, 1, n_train, n_train, nhead, nhead, D, scale, 0, diag);
 
         // Zero-sync GPU slice of first n_kv_test KV heads for test rows (MQA/GQA)
         try eng.sliceKvHeads(sc.k, k_test_kv, n_train, E, n_kv_test * D, diag);
         try eng.sliceKvHeads(sc.v, v_test_kv, n_train, E, n_kv_test * D, diag);
 
         const q_te = sc.q.sub(n_train * E * @sizeOf(f32), n_test * E * @sizeOf(f32));
-        const o_te = sc.attn_out.sub(n_train * E * @sizeOf(f32), n_test * E * @sizeOf(f32));
-        try eng.sdpaBatched(q_te, k_test_kv, v_test_kv, o_te, 1, n_test, n_train, nhead, n_kv_test, D, scale, 0, diag);
+        const o_te = sc.attn_out.sub(n_train * E * aes, n_test * E * aes);
+        try eng.sdpaBatchedActOut(q_te, k_test_kv, v_test_kv, o_te, 1, n_test, n_train, nhead, n_kv_test, D, scale, 0, diag);
     } else {
-        try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, 1, T, n_train, nhead, nhead, D, scale, 0, diag);
+        try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, 1, T, n_train, nhead, nhead, D, scale, 0, diag);
     }
 
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, T, false, diag);
+    try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, T, false, diag);
     try eng.addRmsNormAct(x, sc.proj_out, blk.ln_mlp, sc.ff_norm, T, E, RMS_EPS, diag);
     try eng.linearActInOutGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, T, diag);
     try eng.linearActIn(sc.ff_hid, blk.mlp2, x, T, true, diag);
 }
 
-fn runPreHeadMlp(eng: *compute.Engine, m: PreHeadMlp, x: metal.Buffer, out: metal.Buffer, rows: usize, E: usize, d_ff: usize, diag: *metal.Diag) !void {
-    const norm_buf = try eng.allocActUninit(rows * E, diag);
-    defer norm_buf.deinit();
-    const hid_buf = try eng.allocActUninit(rows * d_ff, diag);
-    defer hid_buf.deinit();
-
+fn runPreHeadMlp(eng: *compute.Engine, m: PreHeadMlp, x: metal.Buffer, out: metal.Buffer, norm_buf: metal.Buffer, hid_buf: metal.Buffer, rows: usize, E: usize, diag: *metal.Diag) !void {
     try eng.copyF32(x, out, rows * E, diag);
     try eng.rmsNormAct(x, m.norm, norm_buf, rows, E, RMS_EPS, diag);
     try eng.linearActInOutGelu(norm_buf, m.mlp0, hid_buf, rows, diag);
     try eng.linearActIn(hid_buf, m.mlp2, out, rows, true, diag);
-    try eng.sync(diag);
 }
 
 fn loadConcatLinear(eng: *compute.Engine, store: *const st.Store, k1: []const u8, k2: []const u8, k3_opt: ?[]const u8, diag: *metal.Diag) !compute.Linear {

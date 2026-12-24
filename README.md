@@ -30,11 +30,12 @@ Everything compiles into a single **`~1.1 MB`** native binary (`zig-out/bin/ztab
 
 All 6 foundation models support:
 - **FP32 (`default`), native FP16 (`--f16`), BF16 (`--bf16`), and Fused Group-32 INT8 (`--q8`)** on Apple Metal:
-  - **Metal 4 TensorOps (`mpp::tensor_ops::matmul2d`)** Neural Accelerator GEMMs (`src/shaders/mpp_gemm.metal`, compiled dynamically with `MTLLanguageVersion4_0` and automatic silent fallback to MSL 3.1 `simdgroup_8x8` on older macOS/GPUs; `--no-mpp` for A/B comparison) — reaching **`70.6–71.9 TFLOP/s`** on `half×half` FFN projections on Apple M5 Ultra
-  - **MSL 3.1 fallback kernels** (`src/shaders/ops.metal`): 9 KiB `shared` / 2-pass `Cs` GEMM w/ direct global store, fused `linearGelu`, 1-simdgroup warp norms (`dim <= 256`), fused residual `add_{rms,layer}_norm{,_warp}{,_f16}`, Lean-verified fused `split_kv_rope_rmsnorm` / `q_rope_rmsnorm_scale`, fused `qkv_proj`/`kv_proj`/`swiglu_split_mul`, tight `O(R*C)` scratch buffers in Kumo/Causilo, and zero-sync GPU layout/embedding pipelines
-  - **Register-only FlashAttention-2 (`sdpa_flash_{f32,f16}_d{16,32,64,128}`, `BN=32`)**: `1 KiB` `diag(α)` `simdgroup_multiply` rescaling + `1 KiB` `O_tile` epilogue + vectorized `float4` global loads + `Ps`-on-`Ss` FP16 aliasing
+  - **Metal 4 TensorOps (`mpp::tensor_ops::matmul2d`)** Neural Accelerator GEMMs (`src/shaders/mpp_gemm.metal`, compiled dynamically with `MTLLanguageVersion4_0` and automatic silent fallback to MSL 3.1 `simdgroup_8x8` on older macOS/GPUs; `--no-mpp` for A/B comparison) — shape/dtype-aware dispatch (`64×32` and `64×64` tiles for `half×half`, reaching **`60.3 / 69.2 / 71.6 TFLOP/s`** on Apple M5 Ultra; MSL 3.1 `64×64` retained for tiny-K tall-skinny `f32`/`x32`)
+  - **End-to-end FP16 activation flow & single-command-buffer inference**: direct FP16 `attn_out` (`out_proj` via `linearActIn` across all 6 foundation models), full FP16 `RowLayer` path in Causilo (`concat_3d_tokens_f16`, `slice_3d_prefix_f16`), and **zero mid-forward GPU syncs** across all 5 model files via GPU `add_col_y_emb`, `col_to_row_cls`, `assemble_tabpfn_v26`, and `extract_col_slice` (1 command buffer per forward pass for regression and `<= 64`-class classification)
+  - **Hybrid FlashAttention-2 (`BN=64` Metal 4 MPP + `BN=32` MSL 3.1, `D=16,32,64,128`, FP32/FP16 output)**: `mpp_sdpa_flash_f16_{out16_}d*` (`BN=64`, direct `tS` store to threadgroup memory, aliased `Ps`, register-only `oT[i] *= row_alpha[ids[1]]` rescaling) dispatched where faster (`k_end > 32` for `D=32` and `D=64, Hq <= 8`); MSL 3.1 `sdpa_flash_{f32,f16}{,_out16}_d*` (`BN=32`, `diag(α)` `simdgroup_multiply`, `O_tile` epilogue, `float4` loads) everywhere else
+  - **MSL 3.1 fallback kernels** (`src/shaders/ops.metal`): 9 KiB `shared` / 2-pass `Cs` GEMM w/ direct global store, fused `linearGelu`, 1-simdgroup warp norms (`dim <= 256`) & fused residual `add_{rms,layer}_norm{,_warp}{,_f16}`, Lean-verified fused `split_kv_rope_rmsnorm` / `q_rope_rmsnorm_scale`, fused `qkv_proj`/`kv_proj`/`swiglu_split_mul`, tight `O(R*C)` scratch buffers in Kumo/Causilo
   - **CPU backend**: macOS Accelerate AMX `cblas_sgemm` + persistent multi-threaded NEON/x86_64 SIMD pool
-- **Lean 4.36.0 formalization (`formal/ZtabFormal.lean`)**: zero-dependency, zero-`sorry` proofs of `rmsnorm_fold_linear` (Theorem 1), `rope_preserves_pair_sq` / `rope_preserves_norm_sq` / `rope_commutes_scalar` (Theorem 2), `online_softmax_merge` (Theorem 3), `kumo_gqa_batch_equiv` (Theorem 4), `sdpa_f16_alias_disjoint` / `gemm_cs_*` (Theorem 5), and `diag_mul_scale`
+- **Lean 4.36.0 formalization (`formal/ZtabFormal.lean`)**: zero-dependency, zero-warning, zero-`sorry` proofs of `rmsnorm_fold_linear` (Theorem 1), `rope_preserves_pair_sq` / `rope_preserves_norm_sq` / `rope_commutes_scalar` (Theorem 2), `online_softmax_merge` (Theorem 3), `kumo_gqa_batch_equiv` (Theorem 4), `sdpa_f16_alias_disjoint` / `gemm_cs_*` (Theorem 5), `diag_mul_scale`, `mpp_sdpa_register_rescale` (Theorem 6), and `pipeline_stage_compose_assoc` / `col_to_row_cls_bounds_and_injective` / `col_to_row_cls_src_disjoint` (Theorem 7)
 - **Built-in profiling & microbenchmarking**: `--profile` (per-kernel GPU timestamps via `GPUStartTime`/`GPUEndTime`, top-12 shapes, buffer alloc time) and `--bench-kernels`
 - **Feature-permutation ensembling (`--ensemble K --seed S`)** with 1× weight loading
 - **Direct CSV/TSV training & inference** (`--train`, `--test`, `--target`, `--out`) with missing-value NaN handling and canonical label encoding
@@ -63,7 +64,7 @@ All verified models match official upstream implementations in FP32 (including i
 | **Kumo-Large** Clf / Reg (w/ NaNs) | Metal / CPU | `2.71e-05` / `4.85e-05` | **`9.63e-06`** / **`2.36e-05`** | Reg `2.74e-06` / `4.30e-06` (Thm 1+2+4) |
 | **Causilo 1.5** Clf / Reg (w/ NaNs) | Metal / CPU | `1.14e-05` / `1.53e-05` | **`5.50e-07`** / **`7.82e-07`** | Reg `1.31e-06` / `1.92e-06` (Thm 2, `D=128` BN=32) |
 
-Native Metal `--f16` (Metal 4 MPP + FP16 activation path) vs Metal FP32 (`128+32×16`, zero NaN/Inf across all 6 models × 2 tasks): `tabicl` `5.26e-04` / `1.07e-03`, `tabpfn-v2.6` `1.19e-04` / `2.53e-04`, `tabpfn` `5.62e-06` / `1.86e-04`, `kumo-small` `7.26e-04` / `1.77e-04`, `kumo-large` `9.01e-04` / `2.89e-04`, `causilo` `2.63e-04` / `1.64e-04`. TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
+Native Metal `--f16` (Metal 4 MPP + end-to-end FP16 `attn_out`/`out_proj` + Causilo `RowLayer` FP16 + single-CB execution) vs Metal FP32 (`512+128×20`, zero NaN/Inf across all 6 models × 2 tasks, plus `--no-mpp --f16` fallback check): `tabicl` `6.19e-04` / `8.42e-04`, `tabpfn-v2.6` `1.17e-04` / `2.31e-04`, `tabpfn` `2.41e-06` / `4.77e-04`, `kumo-small` `9.10e-04` / `1.85e-04`, `kumo-large` `1.75e-03` / `2.60e-04`, `causilo` `2.23e-04` / `2.60e-04` (`--no-mpp`: `tabpfn` `2.41e-06`, `causilo` `2.23e-04`). TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
 
 ### 2. Full Tabular ML & Foundation Model Benchmarks (Apple M5 Ultra)
 
@@ -80,42 +81,44 @@ End-to-end wall time includes process launch, CSV parsing, training (or 1× weig
 
 ### 3. Single-Pass, Steady-State, Kernel & Scaling Throughput (Apple M5 Ultra, 64 GPU cores)
 
-Median of 3 solo runs (min in parentheses) after Phase 4 (Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator GEMMs, register-only FlashAttention-2 `D=16,32,64,128` w/ `BN=32` & `float4` loads, and Lean-verified Theorems 1/2/4 in Kumo & Causilo).
+Median of 3 solo runs (min in brackets) after **Phase 5** (shape/dtype-aware Metal 4 `64×32`/`64×64` MPP GEMMs, hybrid `BN=64` MPP + `BN=32` MSL 3.1 FlashAttention-2 with direct FP16 output, FP16 `out_proj` across all 6 models, full FP16 Causilo `RowLayer`, and single-command-buffer zero-sync forward passes).
 
-#### `512 train + 128 test × 20 features` (Single-Pass `wall / gpu` ms & Steady `ens=4`)
+#### `512 train + 128 test × 20 features` (Single-Pass `wall[min] / gpu[min]` ms & Steady `ens=4`)
 
-| Model | Weight Size | Base FP32 | Phase 3 `f16` | Phase 4 `f32` (`gpu`) | Phase 4 `f16` (`gpu`) | Phase 4 `q8` (`gpu`) | Steady `ens=4` (`f32`/`f16`/`q8` wall / gpu) | PyTorch MPS FP32 / AMP |
+| Model | Weight Size | Base FP32 | Phase 4 `f16` (`gpu`) | Phase 5 `f32` (`gpu`) | Phase 5 `f16` (`gpu`) | Phase 5 `q8` (`gpu`) | Steady `ens=4` (`f32` / `f16` / `q8` wall / gpu) | PyTorch MPS FP32 / AMP |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **TabICL v2** | 105 MB | `73 ms` | `37 ms` | `22 ms` (`6.6`) | **`22 ms`** (`5.9` min) | `36 ms` (`19.5`) | `28.3/18.6` · **`21.0/12.8`** · `28.7/19.5 ms` | `112.4` / `71.9 ms` |
-| **TabPFN v2.6** | 41 MB | `143 ms` | `34 ms` | `43 ms` (`23.7` min) | **`26 ms`** (`16.7` min) | `27 ms` (`17.7` min) | **`16.7/12.9`** · `19.3/15.7` · `21.3/17.7 ms` | — |
-| **TabPFN v3.5** | 835 MB | `129 ms` | `75 ms` | `77 ms` (`40.1` min) | **`54 ms`** (`36.6` min) | `71 ms` (`41.6` min) | **`30.7/18.8`** · `45.3/33.6` · `37.3/24.6 ms` | `28.6` / `31.3 ms` |
-| **Kumo-Small** | 105 MB | `144 ms` | `36 ms` | **`22 ms`** (`10.2` min) | `25 ms` (`14.3` min) | `32 ms` (`21.4` min) | `27.7/21.5` · **`19.7/14.3`** · `28.0/21.5 ms` | `18.4` / `22.0 ms` |
-| **Kumo-Large** | 815 MB | `324 ms` | `77 ms` | `72 ms` (`47.2` min) | **`64 ms`** (`41.0` min) | `69 ms` (`49.6` min) | `43.3/34.9` · **`40.3/32.3`** · `45.7/35.4 ms` | `41.7` / `32.2 ms` |
-| **Causilo 1.5** | 1.0 GB | `376 ms` | `119 ms` | `101 ms` (`68.9` min) | **`93 ms`** (`69.8` min) | `99 ms` (`55.3` min) | `54.0/42.9` · **`48.0/38.0`** · `61.3/50.3 ms` | `64.9` / `55.1 ms` |
+| **TabICL v2** | 105 MB | `73 ms` | `22 ms` (`5.9`) | `16.0` (`6.83`) | **`14.0[13.0]`** (`5.88[5.45]`) | `18.0` (`9.03`) | `12.0/6.83` · **`9.7/5.42`** · `12.7/7.58 ms` | `112.4` / `71.9 ms` |
+| **TabPFN v2.6** | 41 MB | `143 ms` | `26 ms` (`16.7`) | `22.0` (`16.53`) | **`22.0[21.0]`** (`15.57[15.50]`) | `24.0` (`18.17`) | `18.3/16.47` · **`17.7/15.55`** · `20.3/18.20 ms` | — |
+| **TabPFN v3.5** | 835 MB | `129 ms` | `54 ms` (`36.6`) | `40.0` (`23.04`) | **`35.0[30.0]`** (`21.22[15.82]`) | `41.0` (`27.39`) | `31.3/22.98` · **`23.0/14.94`** · `36.0/27.31 ms` | `28.6` / `31.3 ms` |
+| **Kumo-Small** | 105 MB | `144 ms` | `25 ms` (`14.3`) | `19.0` (`7.93`) | **`21.0[16.0]`** (`10.45[6.37]`) | `20.0` (`9.08`) | `12.3/7.89` · **`10.7/6.20`** · `13.0/8.16 ms` | `18.4` / `22.0 ms` |
+| **Kumo-Large** | 815 MB | `324 ms` | `64 ms` (`41.0`) | `51.0` (`34.22`) | **`37.0[37.0]`** (`22.14[21.65]`) | `55.0` (`40.07`) | `42.3/34.15` · **`29.3/21.65`** · `47.7/39.87 ms` | `41.7` / `32.2 ms` |
+| **Causilo 1.5** | 1.0 GB | `376 ms` | `93 ms` (`69.8`) | `68.0` (`48.61`) | **`48.0[48.0]`** (`32.21[31.64]`) | `73.0` (`55.42`) | `60.0/48.66` · **`40.0/30.90`** · `66.0/55.36 ms` | `64.9` / `55.1 ms` |
 
-#### `1024 train + 256 test × 20 features` (Scaling vs Phase 2)
+#### `1024 train + 256 test × 20 features` (Scaling vs Phase 2 & Phase 4)
 
-| Model | Phase 2 `f32` / `f16` | Phase 3 `f32` / `f16` | Phase 4 `f32` (`gpu`) | Phase 4 `f16` (`gpu`) | Phase 4 `q8` (`gpu`) | Speedup vs Phase 2 |
-|---|---:|---:|---:|---:|---:|---:|
-| **TabICL v2** | `66` / `63 ms` | `68` / `63 ms` | `36 ms` (`11.7`) | **`31 ms`** (`9.4` min) | `54 ms` (`31.6`) | **`2.0×`** (`6.7×` GPU) |
-| **TabPFN v2.6** | `69` / `65 ms` | `70` / `65 ms` | `46 ms` (`35.0`) | **`44 ms`** (`32.8`) | `47 ms` (`35.9`) | **`1.5×`** |
-| **TabPFN v3.5** | `130` / `126 ms` | `125` / `123 ms` | **`79 ms`** (`45.8`) | `94 ms` (`60.4`) | `89 ms` (`48.8`) | **`1.6×`** |
-| **Kumo-Small** | `207` / `227 ms` | `38` / `46 ms` | **`33 ms`** (`15.0`) | `42 ms` (`25.4`) | `53 ms` (`36.2`) | **`6.3×`** (FP32) |
-| **Kumo-Large** | `476` / `466 ms` | `129` / `123 ms` | `94 ms` (`66.0`) | **`82 ms`** (`44.7` min) | `98 ms` (`71.3`) | **`5.7×`** (FP16) |
-| **Causilo 1.5** | `710` / `712 ms` | `170` / `160 ms` | `130 ms` (`94.5`) | **`102 ms`** (`68.5` min) | `128 ms` (`97.5`) | **`7.0×`** (FP16) |
+| Model | Phase 2 `f32` / `f16` | Phase 4 `f32` / `f16` | Phase 5 `f32` (`gpu`) | Phase 5 `f16` (`gpu`) | Speedup vs Phase 2 |
+|---|---:|---:|---:|---:|---:|
+| **TabICL v2** | `66` / `63 ms` | `36` / `31 ms` | `26.0` (`11.75`) | **`22.0`** (`9.78[9.72]`) | **`2.9×`** (`6.4×` GPU) |
+| **TabPFN v2.6** | `69` / `65 ms` | `46` / `44 ms` | `43.0` (`35.12`) | **`41.0`** (`33.73[33.52]`) | **`1.6×`** |
+| **TabPFN v3.5** | `130` / `126 ms` | `79` / `94 ms` | `70.0` (`46.04`) | **`51.0`** (`30.07[29.86]`) | **`2.5×`** |
+| **Kumo-Small** | `207` / `227 ms` | `33` / `42 ms` | `28.0` (`14.09`) | **`24.0`** (`11.38[11.26]`) | **`9.5×`** (FP16) |
+| **Kumo-Large** | `476` / `466 ms` | `94` / `82 ms` | `90.0` (`66.02`) | **`63.0[62.0]`** (`41.80[41.78]`) | **`7.4×`** (FP16) |
+| **Causilo 1.5** | `710` / `712 ms` | `130` / `102 ms` | `123.0` (`94.77`) | **`82.0[81.0]`** (`59.18[58.96]`) | **`8.7×`** (FP16) |
 
 #### Kernel Microbenchmark Highlights (`ztab --bench-kernels` vs `--no-mpp` vs PyTorch MPS)
 
 | Kernel / Shape | MSL 3.1 (`--no-mpp`) | **Metal 4 MPP (`mpp=true`)** | PyTorch MPS | Notes |
 |---|---:|---:|---:|---|
-| GEMM `f16` `x16y16` `[640×1024]×[4096×1024]^T` | `244.5 µs` (`22.0 T`) | **`76.0 µs` (`70.6 TFLOP/s`)** | `186.1 µs` (`28.8 T`) | **`2.5×` faster than MPS** |
-| GEMM `f16` `x16y16g` `[640×1024]×[2048×1024]^T` | `135.4 µs` (`19.8 T`) | **`43.8 µs` (`61.4 TFLOP/s`)** | `105.2 µs` (`25.5 T`) | **`2.4×` faster than MPS** |
-| GEMM `f16` `x16y16g` `[640×1024]×[1024×1024]^T` | `90.7 µs` (`14.8 T`) | **`37.7 µs` (`35.7 TFLOP/s`)** | `33.8 µs` (`39.7 T`) | `2.4×` faster than MSL 3.1 |
-| GEMM `f16` `x16y16` `[512×1024]×[128×1024]^T` | `61.9 µs` (`2.2 T`) | **`24.8 µs` (`5.4 TFLOP/s`)** | `67.8 µs` (`2.0 T`) | **`2.7×` faster than MPS** |
-| GEMM `f32` nobias `[15360×128]×[256×128]^T` | **`53.0 µs` (`19.0 T`)** | `113.2 µs` (`8.9 TFLOP/s`) | `151.5 µs` (`6.6 T`) | MSL 3.1 wins small-K / FP32 |
-| SDPA `f32`/`f16` `B=640 H=4 Lq=24 Lk=24 D=32` | — | **`30.2 / 30.1 µs`** | `32.5 / 64.7 µs` | **Beats MPS** (was `44.5 µs`) |
-| SDPA `f32`/`f16` `B=1 H=16 Lq=640 Lk=512 D=64` | — | **`101.8 / 106.7 µs`** | `86.6 / 33.7 µs` | `2.7×` faster than Phase 3 |
-| SDPA `f32`/`f16` `B=1 H=8 Lq=640 Lk=512 D=128` | — | **`145.2 / 153.7 µs`** | `117.9 / 53.8 µs` | `2.5×` faster than Phase 3 |
+| GEMM `f16` `x16y16` `[640×1024]×[4096×1024]^T` | `244.5 µs` (`22.0 T`) | **`74.9 µs` (`71.64 TFLOP/s`)** | `186.1 µs` (`28.8 T`) | MPP `64×64`, **`2.5×` vs MPS** |
+| GEMM `f16` `x16y16` `[640×1024]×[2048×1024]^T` | `134.9 µs` (`19.9 T`) | **`38.8 µs` (`69.15 TFLOP/s`)** | `105.2 µs` (`25.5 T`) | MPP `64×64`, **`2.7×` vs MPS** |
+| GEMM `f16` `x16y16` `[640×1024]×[1024×1024]^T` | `90.5 µs` (`14.8 T`) | **`22.2 µs` (`60.33 TFLOP/s`)** | `33.8 µs` (`39.7 T`) | MPP `64×32`, **`1.5×` vs MPS** |
+| GEMM `f16` `x16y16` `[512×1024]×[128×1024]^T` | `62.0 µs` (`2.2 T`) | **`17.3 µs` (`7.77 TFLOP/s`)** | `67.8 µs` (`2.0 T`) | MPP `64×32`, **`3.9×` vs MPS** |
+| GEMM `f16` `x16y16g` `[15360×128]×[256×128]^T` | `61.6 µs` (`16.4 T`) | **`40.1 µs` (`25.11 TFLOP/s`)** | `151.5 µs` (`6.6 T` f32) | MPP `64×32` wins `x16y16` |
+| SDPA `f16` / `out16` `B=640 H=4 Lq=24 Lk=24 D=32` | `30.0 / 29.1 µs` | `29.1 / 30.2 µs` (MSL3.1) | `32.5 / 64.7 µs` | `BN=32` wins short keys |
+| SDPA `f16` / `out16` `B=20 H=4 Lq=640 Lk=128 D=32` | `62.6 / 62.1 µs` | **`54.7 / 56.0 µs`** | — | MPP `BN=64` (`tS` direct) |
+| SDPA `f16` / `out16` `B=1 H=8 Lq=640 Lk=512 D=64` | `79.7 / 80.5 µs` | **`76.4 / 74.1 µs`** | — | MPP `BN=64` (`tS` direct) |
+| SDPA `f16` / `out16` `B=1 H=16 Lq=640 Lk=512 D=64` | `106.9 / 107.9 µs` | `107.1 / 107.5 µs` (MSL3.1) | `86.6 / 33.7 µs` | `BN=32` avoids reg spill |
+| SDPA `f16` / `out16` `B=1 H=8 Lq=640 Lk=512 D=128` | `154.0 / 153.9 µs` | `153.5 / 154.0 µs` (MSL3.1) | `117.9 / 53.8 µs` | `BN=32` (`D=128`) |
 
 Steady-state per-pass time is `(ens=4 - ens=1) / 3` using end-to-end CSV `infer=XXms` and batched `gpu=XX.Xms`. Cold-start model load in `ztab` is `8–216 ms` (vs several seconds for Python + PyTorch import/init).
 
@@ -148,7 +151,7 @@ Steady-state per-pass time is `(ens=4 - ens=1) / 3` using end-to-end CSV `infer=
 
 - **Class count limits**: TabICL v2, TabPFN v2.6, Kumo-Tabular, and Causilo 1.5 use their native `<= 10`-class heads (ECOC / multi-class extension is not yet implemented for those). TabPFN v3.5 supports up to **160 classes** natively via `ManyClassDecoder`.
 - **Preprocessing parity**: Foundation model CSV mode uses train-only standardization (plus `log` sigma-clipping for Kumo) and native missing-value handling, without the full multi-view power/rank-Gaussian preprocessing recipes used by default Python wrappers — accuracy on heavily skewed features may benefit from `--ensemble K` or upstream preprocessing.
-- **Remaining optimization headroom & precision caveats**: In steady-state `ens=4` (`512+128×20`), `ztab` now beats warm PyTorch MPS on **TabICL v2** (`21.0 ms` wall / `12.8 ms` GPU vs `71.9–112.4 ms`), **Causilo 1.5** (`48.0 ms` / `38.0 ms` vs `55.1–64.9 ms`), and **Kumo-Small** (`19.7 ms` / `14.3 ms` vs `18.4–22.0 ms`), matches **Kumo-Large** (`40.3 ms` / `32.3 ms` vs `41.7 / 32.2 ms`), and matches/beats **TabPFN v3.5** in FP32 (`30.7 ms` / `18.8 ms` vs `28.6 / 31.3 ms`). Key remaining headroom: (1) Metal 4 MPP only activates Apple M5 Neural Accelerators (`35–72 TFLOP/s`) for pure `half×half` (`x16y16`), while `f32`/`bf16`/mixed `x32y16` and small-K `[15360×128]×[256×128]^T` currently perform better on our MSL 3.1 `64×64` tiled kernel (`53.0 µs` vs `113.2 µs`), so shape/dtype-aware MPP dispatch and FP16 `Q/K/V`/residual streams are natural next steps; (2) on `tabpfn v3.5` `ens=4`, `f32` (`30.7 ms` / `18.8 ms` GPU) beat `f16` (`45.3 ms` / `33.6 ms` GPU) in this run — likely mixed-precision dispatch / CPU preprocessing variance; (3) `forward - gpu` still includes `8–20 ms` of host-side preprocessing on large models.
+- **Remaining optimization headroom & caveats**: In steady-state `ens=4` (`512+128×20`), `ztab --f16` now beats warm PyTorch MPS on **every benchmarked model** in both wall and GPU time: **TabICL v2** (`9.7 / 5.42 ms` vs `71.9–112.4 ms`), **Kumo-Small** (`10.7 / 6.20 ms` vs `18.4–22.0 ms`), **TabPFN v3.5** (`23.0 / 14.94 ms` vs `28.6 / 31.3 ms`), **Kumo-Large** (`29.3 / 21.65 ms` vs `41.7 / 32.2 ms`), and **Causilo 1.5** (`40.0 / 30.90 ms` vs `55.1–64.9 ms`). Remaining bottlenecks: (1) on `SDPA` with `H=16, D=64` (`107 µs`) and `D=128` (`154 µs`), PyTorch MPS SDPA (`33.7 / 53.8 µs`) still leads by ~2.9–3.2× because `ztab` keeps `Q, K, V` in FP32 and converts `float → half` inside each K/V tile loop; (2) on `tabpfn-v2.6`, `col_qkv`/`row_qkv` (`[5632×192]×[576×192]^T`) remain `float × half` (`~7 ms`), and steady-state `ens=4` (`17.7 / 15.55 ms`) was ~1.0–2.6 ms slower than Phase 4's `16.7 / 12.9 ms` (`f32`) despite faster `ens=1` (`26 → 22 ms`, `16.7 → 15.5 ms` GPU); (3) `forward - gpu` includes `4–16 ms` of host-side preprocessing (ECDF/Fourier/standardization).
 - **CatBoost JSON**: `src/catboost.zig` uses a CatBoost-style oblivious-tree JSON schema (`oblivious_trees`/`splits`/`leaf_values`) and supports optional `features_info.float_features` border lookup, but has not been oracle-tested against the Python `catboost` package.
 - **Tabular MLP**: `src/mlp.zig` runs parallel `@Vector(8, f32)` SIMD CPU analytical backprop with fixed simple defaults, explaining the uncalibrated logloss on small datasets.
 
