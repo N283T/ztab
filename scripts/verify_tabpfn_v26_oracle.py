@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Verify FP32 numerical parity of ztab TabPFN v2.6 against official PyTorch TabPFNV2p6 (classification & regression)."""
 from __future__ import annotations
@@ -11,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-SCRATCH_PKG_PARENT = Path("/Users/n283t/.gemini/antigravity/brain/5f047b34-e199-4665-a893-193afb4f1648/scratch")
+SCRATCH_PKG_PARENT = Path(os.environ.get("TABPFN_REF_DIR", "./refs"))
 ZTAB_BIN = Path.home() / "ghq/github.com/N283T/ztab/zig-out/bin/ztab"
 
 

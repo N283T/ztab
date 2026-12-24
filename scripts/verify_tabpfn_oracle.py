@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Verify FP32 numerical parity of ztab TabPFN v3.5 against official PyTorch TabPFNV3p5 (classification & regression)."""
 from __future__ import annotations
@@ -14,7 +15,7 @@ import torch
 from safetensors.torch import load_file
 
 # Add copied tabpfn package parent to sys.path if tabpfn isn't installed
-SCRATCH_PKG_PARENT = Path("/Users/n283t/.gemini/antigravity/brain/5f047b34-e199-4665-a893-193afb4f1648/scratch")
+SCRATCH_PKG_PARENT = Path(os.environ.get("TABPFN_REF_DIR", "./refs"))
 if (SCRATCH_PKG_PARENT / "tabpfn_pkg").exists():
     # Create a tiny symlink/alias or load via importlib if needed
     pass

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
-REF_CAUSILO = "/Users/n283t/.gemini/antigravity/brain/5f047b34-e199-4665-a893-193afb4f1648/scratch/refs/causilo/src"
+REF_CAUSILO = os.environ.get("REF_CAUSILO", "./refs/causilo/src")
 sys.path.insert(0, REF_CAUSILO)
 from causilo.v1_5.nn.model import Model
 from causilo.v1_5.nn.model_config import ModelConfig

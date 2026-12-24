@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-REF = "/Users/n283t/.gemini/antigravity/brain/5f047b34-e199-4665-a893-193afb4f1648/scratch/refs/nanotabicl"
+REF = os.environ.get("REF_NANOTABICL", "./refs/nanotabicl")
 sys.path.insert(0, REF)
 from model import NanoTabICLv2
 

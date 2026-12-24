@@ -8,7 +8,7 @@ import tempfile
 import numpy as np
 import torch
 
-REF_SDM = "/Users/n283t/.gemini/antigravity/brain/5f047b34-e199-4665-a893-193afb4f1648/scratch/refs/sdm"
+REF_SDM = os.environ.get("REF_SDM", "./refs/sdm")
 sys.path.insert(0, REF_SDM)
 from sdm.models.kumo.tabular.model import _KumoTabular, MODEL_KWARGS
 
