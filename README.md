@@ -29,11 +29,11 @@ Everything compiles into a single **`~1.1 MB`** native binary (`zig-out/bin/ztab
 | **Nums AI Causilo 1.5** | `--model causilo` | **1.0 GB** (clf) / **1.0 GB** (reg) | Direct zero-copy `mmap` native `.safetensors`: ECDF midrank + Fourier embedding, 8 paired Column/Row layers (SwiGLU, unit-RMS Q/K heads, `BoundedQASSMax`, final RowLayer broadcast-before-gather), 24-layer `PredictionBlock` (`W=1024, H=8`); 10 classes & 999 quantiles |
 
 All 6 foundation models support:
-- **FP32 (`default`), native FP16 (`--f16`), BF16 (`--bf16`), and Fused Group-32 INT8 (`--q8`)** on Apple Metal (`simdgroup_float8x8` / `simdgroup_half8x8` / `simdgroup_bfloat8x8`, zero-sync GPU layout/token pipelines, and generalized FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}`) and CPU (macOS Accelerate AMX `cblas_sgemm` + persistent thread pool)
+- **FP32 (`default`), native FP16 (`--f16`), BF16 (`--bf16`), and Fused Group-32 INT8 (`--q8`)** on Apple Metal (9 KiB `shared` / 2-pass `Cs` GEMM w/ fast direct global store & fused `linearGelu`, zero-sync GPU layout/embedding pipelines, and generalized FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}`) and CPU (macOS Accelerate AMX `cblas_sgemm` + persistent thread pool)
 - **Feature-permutation ensembling (`--ensemble K --seed S`)** with 1× weight loading
 - **Direct CSV/TSV training & inference** (`--train`, `--test`, `--target`, `--out`) with missing-value NaN handling and canonical label encoding
 
-Classic ML trainers (`xgb`, `catboost`, `rf`, `et`) use the persistent `compute.Pool` (`--threads N`, default 8) with deterministic reductions/seeds, and `mlp` uses `@Vector(8, f32)` SIMD kernels.
+Classic ML trainers (`lgbm`, `xgb`, `catboost`, `rf`, `et`, `mlp`) use the persistent `compute.Pool` (`--threads N`, default 8; `lgbm` auto-selects 1 thread when `n_rows * n_features < 20_000`) with deterministic reductions/seeds, and `mlp` combines `@Vector(8, f32)` SIMD kernels with parallel mini-batch gradient accumulation.
 
 ## Verification & Benchmarks (Apple M5 Ultra, 96 GiB)
 
@@ -53,11 +53,11 @@ All verified models match official upstream implementations in FP32 (including i
 | **TabPFN v3.5** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `2.29e-05` / `5.05e-05` | **`1.28e-06`** / **`2.89e-06`** | Direct `.safetensors` |
 | **TabPFN v2.6** Clf (w/ NaNs) | Metal / CPU | `5.07e-04` / `2.98e-04` | **`8.21e-06`** / **`4.98e-06`** | 64 thinking rows + `sdpa_flash_f32_d64` |
 | **TabPFN v2.6** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `1.62e-05` / `3.00e-05` | **`8.25e-07`** / **`1.56e-06`** | 5000 bar logits |
-| **Kumo-Small** Clf / Reg (w/ NaNs) | Metal / CPU | `3.53e-05` / `5.25e-05` | **`2.43e-06`** / **`3.90e-06`** | Reg `1.29e-06` / `3.00e-06` |
-| **Kumo-Large** Clf / Reg (w/ NaNs) | Metal / CPU | `1.60e-05` / `5.48e-05` | **`6.79e-06`** / **`2.40e-05`** | Reg `2.60e-06` / `3.88e-06` (GQA `kv_heads_q=2`) |
-| **Causilo 1.5** Clf / Reg (w/ NaNs) | Metal / CPU | `1.00e-05` / `1.76e-05` | **`5.17e-07`** / **`7.77e-07`** | Reg `1.29e-06` / `2.20e-06` (native mmap) |
+| **Kumo-Small** Clf / Reg (w/ NaNs) | Metal / CPU | `4.29e-05` / `6.77e-05` | **`1.95e-06`** / **`4.60e-06`** | Reg `1.09e-06` / `2.34e-06` |
+| **Kumo-Large** Clf / Reg (w/ NaNs) | Metal / CPU | `2.02e-05` / `5.97e-05` | **`7.92e-06`** / **`2.83e-05`** | Reg `2.64e-06` / `4.13e-06` (GQA `kv_heads_q=2`) |
+| **Causilo 1.5** Clf / Reg (w/ NaNs) | Metal / CPU | `1.00e-05` / `1.53e-05` | **`5.56e-07`** / **`7.82e-07`** | Reg `1.21e-06` / `1.92e-06` (native mmap) |
 
-Native Metal `--f16` vs Metal FP32 (`128+32×16`, zero NaN/Inf across all models): `tabicl` `4.48e-04` / `8.26e-04`, `tabpfn` `1.95e-06` / `1.76e-04`, `kumo-small` `6.27e-04` / `2.04e-04`, `kumo-large` `2.17e-03` / `2.43e-04`, `causilo` `1.68e-04` / `1.82e-04`. TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
+Native Metal `--f16` vs Metal FP32 (`128+32×16`, zero NaN/Inf across all 6 models): `tabicl` `4.48e-04` / `8.26e-04`, `tabpfn-v2.6` `2.62e-04` / `2.56e-04`, `tabpfn` `1.95e-06` / `1.76e-04`, `kumo-small` `7.07e-04` / `2.24e-04`, `kumo-large` `2.33e-03` / `2.27e-04`, `causilo` `1.54e-04` / `1.62e-04`. TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
 
 ### 2. Full Tabular ML & Foundation Model Benchmarks (Apple M5 Ultra)
 
@@ -74,51 +74,51 @@ End-to-end wall time includes process launch, CSV parsing, training (or 1× weig
 
 ### 3. Single-Pass Forward Throughput (`512 train + 128 test × 20 features`, Apple M5 Ultra)
 
-Median of 3 runs (1 warmup; min in parentheses) after zero-sync GPU refactor, generalized FlashAttention-2 (`D=32,64,128`), vectorized `bf16`/`q8` GEMM, and native `--f16` MMA. Baseline (pre-optimization) Metal FP32 and PyTorch MPS (`warm`, same input) shown for comparison:
+Median of 3 runs (1 warmup; min in parentheses) after Phase 1 (zero-sync GPU ops, FlashAttention-2 `D=32,64,128`, vectorized `bf16`/`q8` GEMM, `--f16` MMA) and Phase 2 (9 KiB shared / 2-pass `Cs` GEMM + direct global store, fused `linearGelu`, GPU-accelerated Kumo/Causilo embeddings, fully batched TabPFN v2.6 column SDPA). Baseline (pre-optimization) Metal FP32 and PyTorch MPS (`warm`, same input) shown for comparison:
 
-| Model | Weight Size | Prev Metal FP32 | Metal FP32 | Metal FP16 | Metal BF16 | Metal Q8 | CPU FP32 (30t AMX) | PyTorch MPS FP32 / AMP |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **TabICL v2** | 105 MB | `73.0 ms` | `59.0 ms` (`55`) | **`45.0 ms`** (`44`) | `56.0 ms` (`46`) | **`41.0 ms`** (`38`) | `251.0 ms` | `112.4` / `71.9 ms` |
-| **TabPFN v2.6** | 41 MB | `143.0 ms` | **`109.0 ms`** (`109`) | `110.0 ms` (`109`) | `110.0 ms` (`109`) | `110.0 ms` (`110`) | `656.0 ms` | — |
-| **TabPFN v3.5** | 835 MB | `129.0 ms` | **`72.0 ms`** (`71`) | `81.0 ms` (`70`) | `78.0 ms` (`74`) | `80.0 ms` (`70`) | `616.0 ms` | `28.6` / `31.3 ms` |
-| **Kumo-Small** | 105 MB | `144.0 ms` | **`115.0 ms`** (`114`) | `115.0 ms` (`114`) | `116.0 ms` (`116`) | `115.0 ms` (`114`) | `328.0 ms` | `18.4` / `22.0 ms` |
-| **Kumo-Large** | 815 MB | `324.0 ms` | `243.0 ms` (`239`) | `251.0 ms` (`216`) | `256.0 ms` (`246`) | **`232.0 ms`** (`215`) | `1287.0 ms` | `41.7` / `32.2 ms` |
-| **Causilo 1.5** | 1.0 GB | `376.0 ms` | `268.0 ms` (`232`) | **`260.0 ms`** (`223`) | `267.0 ms` (`241`) | **`259.0 ms`** (`251`) | `1831.0 ms` | `64.9` / `55.1 ms` |
+| Model | Weight Size | Base FP32 | Phase 1 FP32 | Metal FP32 | Metal FP16 | Metal BF16 | Metal Q8 | CPU FP32 (30t AMX) | PyTorch MPS FP32 / AMP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **TabICL v2** | 105 MB | `73.0 ms` | `59.0 ms` | `53.0 ms` (`43`) | **`40.0 ms`** (`37`) | `59.0 ms` (`49`) | `41.0 ms` (`38`) | `250.0 ms` | `112.4` / `71.9 ms` |
+| **TabPFN v2.6** | 41 MB | `143.0 ms` | `109.0 ms` | `37.0 ms` (`36`) | **`34.0 ms`** (`34`) | `35.0 ms` (`34`) | **`34.0 ms`** (`34`) | `640.0 ms` | — |
+| **TabPFN v3.5** | 835 MB | `129.0 ms` | `72.0 ms` | `80.0 ms` (`73`) | **`70.0 ms`** (`70`) | `79.0 ms` (`73`) | `102.0 ms` (`70`) | `661.0 ms` | `28.6` / `31.3 ms` |
+| **Kumo-Small** | 105 MB | `144.0 ms` | `115.0 ms` | `85.0 ms` (`84`) | **`84.0 ms`** (`83`) | `85.0 ms` (`85`) | `87.0 ms` (`87`) | `299.0 ms` | `18.4` / `22.0 ms` |
+| **Kumo-Large** | 815 MB | `324.0 ms` | `243.0 ms` | `163.0 ms` (`160`) | **`158.0 ms`** (`154`) | `191.0 ms` (`175`) | `174.0 ms` (`157`) | `1273.0 ms` | `41.7` / `32.2 ms` |
+| **Causilo 1.5** | 1.0 GB | `376.0 ms` | `268.0 ms` | `233.0 ms` (`218`) | `236.0 ms` (`221`) | `246.0 ms` (`245`) | **`229.0 ms`** (`210`) | `1876.0 ms` | `64.9` / `55.1 ms` |
 
-Cold-start model load in `ztab` is `6–184 ms` (vs several seconds for Python + PyTorch import/init).
+Cold-start model load in `ztab` is `6–199 ms` (vs several seconds for Python + PyTorch import/init).
 
-### 4. Classic ML Speedup vs Pre-Optimization & Python (`n_estimators=100`, `n_jobs=1`)
+### 4. Classic ML Speedup vs Baseline & Python (`n_estimators=100`, `n_jobs=1`)
 
-`ztab_cli` is full end-to-end process launch + CSV parse + train + predict (median of 3 runs, default 8 threads); `py(1t)` is warm in-process Python fit+predict with `n_jobs=1` (macOS `libomp` spins heavily at `n_jobs>=4`):
+`ztab_cli` is full end-to-end process launch + CSV parse + train + predict (median of 3 runs, default 8 threads; `lgbm` auto-uses 1 thread when `n_rows * n_features < 20_000`); `py(1t)` is warm in-process Python fit+predict with `n_jobs=1` (macOS `libomp` spins heavily at `n_jobs>=4`):
 
-| Dataset | Model | Prev `ztab` | New `ztab_cli` (`fit`) | Python `n_jobs=1` | Speedup vs Prev |
+| Dataset | Model | Base `ztab` | Phase 2 `ztab_cli` (`fit`) | Python `n_jobs=1` | Total Speedup vs Base |
 |---|---|---:|---:|---:|---:|
-| **BreastCancer** (`455×30`, bin) | `lgbm` | `56 ms` | `40.7 ms` (`34 ms`) | `33.4 ms` | `1.4×` (`25.3 ms` @ `--threads 1`) |
-| **BreastCancer** | `xgb` | `19 ms` | **`13.5 ms`** (`9 ms`) | `18.0 ms` | `1.4×` |
-| **BreastCancer** | `catboost` | `38 ms` | **`14.6 ms`** (`9 ms`) | — | **`2.6×`** |
-| **BreastCancer** | `rf` | `55 ms` | **`13.6 ms`** (`9 ms`) | `49.3 ms` | **`4.0×`** (`3.6×` vs sklearn) |
-| **BreastCancer** | `et` | `12 ms` | **`6.6 ms`** (`1 ms`) | `30.2 ms` | `1.8×` (`4.6×` vs sklearn) |
-| **BreastCancer** | `mlp` | `1967 ms` | **`883.9 ms`** (`879 ms`) | — | **`2.2×`** |
-| **Digits** (`1437×64`, 10-cls) | `lgbm` | `314 ms` | `288.0 ms` (`276 ms`) | `215.1 ms` | `1.1×` |
-| **Digits** | `xgb` | `581 ms` | **`153.1 ms`** (`145 ms`) | `82.2 ms` | **`3.8×`** |
-| **Digits** | `catboost` | `308 ms` | **`59.3 ms`** (`52 ms`) | — | **`5.2×`** |
-| **Digits** | `rf` | `169 ms` | **`35.1 ms`** (`28 ms`) | `110.3 ms` | **`4.8×`** (`3.1×` vs sklearn) |
-| **Digits** | `et` | `84 ms` | **`21.2 ms`** (`14 ms`) | `84.5 ms` | **`4.0×`** (`4.0×` vs sklearn) |
-| **Digits** | `mlp` | `7033 ms` | **`2978.3 ms`** (`2971 ms`) | — | **`2.4×`** |
-| **Diabetes** (`353×10`, reg) | `xgb` | `12 ms` | **`15.4 ms`** (`10 ms`) | `18.3 ms` | — |
-| **Diabetes** | `catboost` | `13 ms` | **`10.1 ms`** (`5 ms`) | — | `1.3×` |
-| **Diabetes** | `rf` | `42 ms` | **`12.1 ms`** (`7 ms`) | `64.6 ms` | **`3.5×`** (`5.3×` vs sklearn) |
-| **Diabetes** | `et` | `15 ms` | **`7.9 ms`** (`2 ms`) | `45.8 ms` | `1.9×` (`5.8×` vs sklearn) |
-| **Diabetes** | `mlp` | `1449 ms` | **`663.9 ms`** (`653 ms`) | — | **`2.2×`** |
+| **BreastCancer** (`455×30`, bin) | `lgbm` | `56 ms` | **`25.4 ms`** (`19 ms`) | `42.6 ms` | **`2.2×`** (`1.7×` vs Python) |
+| **BreastCancer** | `xgb` | `19 ms` | **`13.3 ms`** (`9 ms`) | `26.4 ms` | `1.4×` (`2.0×` vs Python) |
+| **BreastCancer** | `catboost` | `38 ms` | **`14.3 ms`** (`10 ms`) | — | **`2.7×`** |
+| **BreastCancer** | `rf` | `55 ms` | **`13.1 ms`** (`8 ms`) | `49.2 ms` | **`4.2×`** (`3.8×` vs sklearn) |
+| **BreastCancer** | `et` | `12 ms` | **`6.2 ms`** (`2 ms`) | `30.2 ms` | **`1.9×`** (`4.9×` vs sklearn) |
+| **BreastCancer** | `mlp` | `1967 ms` | **`279.6 ms`** (`274 ms`) | — | **`7.0×`** |
+| **Digits** (`1437×64`, 10-cls) | `lgbm` | `314 ms` | `289.8 ms` (`278 ms`) | `217.8 ms` | `1.1×` |
+| **Digits** | `xgb` | `581 ms` | **`152.6 ms`** (`146 ms`) | `85.9 ms` | **`3.8×`** |
+| **Digits** | `catboost` | `308 ms` | **`60.1 ms`** (`52 ms`) | — | **`5.1×`** |
+| **Digits** | `rf` | `169 ms` | **`35.4 ms`** (`28 ms`) | `113.1 ms` | **`4.8×`** (`3.2×` vs sklearn) |
+| **Digits** | `et` | `84 ms` | **`22.2 ms`** (`15 ms`) | `89.2 ms` | **`3.8×`** (`4.0×` vs sklearn) |
+| **Digits** | `mlp` | `7033 ms` | **`934.1 ms`** (`920 ms`) | — | **`7.5×`** |
+| **Diabetes** (`353×10`, reg) | `lgbm` | `26 ms` | **`11.1 ms`** (`5 ms`) | `7.1 ms` | **`2.3×`** |
+| **Diabetes** | `xgb` | `12 ms` | `15.6 ms` (`11 ms`) | `18.6 ms` | `1.2×` vs Python |
+| **Diabetes** | `catboost` | `13 ms` | **`10.4 ms`** (`5 ms`) | — | `1.3×` |
+| **Diabetes** | `rf` | `42 ms` | **`12.3 ms`** (`7 ms`) | `65.3 ms` | **`3.4×`** (`5.3×` vs sklearn) |
+| **Diabetes** | `et` | `15 ms` | **`8.1 ms`** (`3 ms`) | `46.8 ms` | **`1.9×`** (`5.8×` vs sklearn) |
+| **Diabetes** | `mlp` | `1449 ms` | **`206.9 ms`** (`200 ms`) | — | **`7.0×`** |
 
 ### Caveats & Limitations
 
 - **Class count limits**: TabICL v2, TabPFN v2.6, Kumo-Tabular, and Causilo 1.5 use their native `<= 10`-class heads (ECOC / multi-class extension is not yet implemented for those). TabPFN v3.5 supports up to **160 classes** natively via `ManyClassDecoder`.
 - **Preprocessing parity**: Foundation model CSV mode uses train-only standardization (plus `log` sigma-clipping for Kumo) and native missing-value handling, without the full multi-view power/rank-Gaussian preprocessing recipes used by default Python wrappers — accuracy on heavily skewed features may benefit from `--ensemble K` or upstream preprocessing.
-- **Remaining gap vs warm PyTorch MPS**: After eliminating mid-graph CPU syncs, `ztab` beats PyTorch MPS on TabICL v2 (`41–59 ms` vs `71.9–112.4 ms`), while warm PyTorch MPS remains ~2.5–6× faster on TabPFN v3.5, Kumo, and Causilo because `ztab` still stores activations in FP32 and executes unfused elementwise/norm/projection dispatches per layer (plus one host transpose at stage boundaries).
-- **Small-dataset threading overhead**: On tiny datasets like BreastCancer (`455×30`), LightGBM's spin-based pool is faster with `--threads 1` (`25.3 ms`) than default `--threads 8` (`40.7 ms`).
+- **Remaining gap vs warm PyTorch MPS**: `ztab` beats warm PyTorch MPS on TabICL v2 (`40–53 ms` vs `71.9–112.4 ms`) and cuts TabPFN v2.6 to `34–37 ms`, while warm PyTorch MPS remains ~2.2–4.5× faster on TabPFN v3.5, Kumo, and Causilo because `ztab` still stores intermediate activations in FP32 and executes unfused norm/attention/projection dispatches per layer.
 - **CatBoost JSON**: `src/catboost.zig` uses a CatBoost-style oblivious-tree JSON schema (`oblivious_trees`/`splits`/`leaf_values`) and supports optional `features_info.float_features` border lookup, but has not been oracle-tested against the Python `catboost` package.
-- **Tabular MLP**: `src/mlp.zig` runs single-threaded CPU analytical backprop (now `@Vector(8, f32)` SIMD-vectorized) with fixed simple defaults, explaining the higher wall time and uncalibrated logloss on small datasets.
+- **Tabular MLP**: `src/mlp.zig` runs parallel `@Vector(8, f32)` SIMD CPU analytical backprop with fixed simple defaults, explaining the uncalibrated logloss on small datasets.
 
 ## Build & Usage
 

@@ -6,9 +6,23 @@ using namespace metal;
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 
+// Exact erf(x) approximation (Abramowitz & Stegun 7.1.26, max err < 1.5e-7)
+inline float erf_exact(float x) {
+    float sign = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float y = 1.0f - poly * exp(-ax * ax);
+    return sign * y;
+}
+
+inline float gelu_exact(float x) {
+    return 0.5f * x * (1.0f + erf_exact(x * 0.7071067811865475244f));
+}
+
 // ============================================================================
 // 1. Tiled simdgroup_8x8 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ bias[N])
-//    has_bias: 0 = overwrite without bias, 1 = overwrite + bias[n], 2 = accumulate (+=), 3 = accumulate + bias[n]
+//    has_bias bits: bit 0 = add_bias, bit 1 = accumulate (+=), bit 2 = apply_gelu
 // ============================================================================
 
 struct GemmParams {
@@ -23,14 +37,16 @@ inline void gemm_nt_64x64_impl(
     device const float *bias,
     device float *Y,
     constant GemmParams &p,
-    threadgroup AT *As,
-    threadgroup AT *Bs,
+    threadgroup AT *shared,
     uint3 tg,
     uint tid,
     uint sg
 ) {
     constexpr uint BM = 64, BN = 64, BK = 32, LD = 36;
     constexpr uint TM = 4, TN = 4;
+
+    threadgroup AT *As = shared;
+    threadgroup AT *Bs = shared + BM * LD;
 
     const uint m0 = tg.y * BM;
     const uint n0 = tg.x * BN;
@@ -114,30 +130,44 @@ inline void gemm_nt_64x64_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store via threadgroup staging buffer so bias/accumulate/bounds are exact.
-    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(As);
-    constexpr uint CLD = 64;
-    UNROLL for (uint i = 0; i < TM; i++) {
-        UNROLL for (uint j = 0; j < TN; j++) {
-            simdgroup_store(acc[i][j], Cs + (sm + i * 8) * CLD + (sn + j * 8), CLD);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool add_bias = (p.has_bias & 1u) != 0u;
+    const bool accum = (p.has_bias & 2u) != 0u;
+    const bool apply_gelu = (p.has_bias & 4u) != 0u;
 
-    // 128 threads store 64x64 = 4096 floats -> 32 floats per thread.
-    const bool add_bias = (p.has_bias == 1u || p.has_bias == 3u);
-    const bool accum = (p.has_bias == 2u || p.has_bias == 3u);
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        const uint rm = idx >> 6;
-        const uint rn = idx & 63u;
-        const uint gm = m0 + rm;
-        const uint gn = n0 + rn;
-        if (gm < p.M && gn < p.N) {
-            float v = Cs[rm * CLD + rn];
-            if (add_bias) v += bias[gn];
-            const ulong out_idx = (ulong)gm * p.N + gn;
-            Y[out_idx] = accum ? (Y[out_idx] + v) : v;
+    if (!add_bias && !accum && !apply_gelu && full_m && full_n) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    // 2-pass 32x64 threadgroup staging fits inside 9 KiB (half/bfloat) shared buffer.
+    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(shared);
+    constexpr uint CLD = 64;
+    const uint c_row_base = (sg >> 1) * 16u;
+    UNROLL for (uint p_half = 0; p_half < 2; p_half++) {
+        UNROLL for (uint i_loc = 0; i_loc < 2; i_loc++) {
+            const uint i = p_half * 2 + i_loc;
+            UNROLL for (uint j = 0; j < TN; j++) {
+                simdgroup_store(acc[i][j], Cs + (c_row_base + i_loc * 8) * CLD + (sn + j * 8), CLD);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < 32 * 64; idx += 128) {
+            const uint rm = idx >> 6;
+            const uint rn = idx & 63u;
+            const uint gm = m0 + ((rm < 16u) ? (rm + p_half * 16u) : (rm + 16u + p_half * 16u));
+            const uint gn = n0 + rn;
+            if (gm < p.M && gn < p.N) {
+                float v = Cs[rm * CLD + rn];
+                if (add_bias) v += bias[gn];
+                if (apply_gelu) v = gelu_exact(v);
+                const ulong out_idx = (ulong)gm * p.N + gn;
+                Y[out_idx] = accum ? (Y[out_idx] + v) : v;
+            }
+        }
+        if (p_half == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -151,9 +181,8 @@ kernel void gemm_f32_nt(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float As[64 * 64]; // 16 KiB (also used as 64x64 C staging)
-    threadgroup float Bs[64 * 36]; // 9 KiB
-    gemm_nt_64x64_impl<float, float, simdgroup_float8x8>(X, W, bias, Y, p, As, Bs, tg, tid, sg);
+    threadgroup float shared[64 * 72]; // 18 KiB (As + Bs, aliased to 32x64 float C staging)
+    gemm_nt_64x64_impl<float, float, simdgroup_float8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 kernel void gemm_bf16_nt(
@@ -166,9 +195,8 @@ kernel void gemm_bf16_nt(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup bfloat As[64 * 128]; // 16 KiB (reinterpreted as 64x64 float C staging)
-    threadgroup bfloat Bs[64 * 36];
-    gemm_nt_64x64_impl<bfloat, bfloat, simdgroup_bfloat8x8>(X, W, bias, Y, p, As, Bs, tg, tid, sg);
+    threadgroup bfloat shared[64 * 72]; // 9 KiB (As + Bs, aliased to 32x64 float C staging)
+    gemm_nt_64x64_impl<bfloat, bfloat, simdgroup_bfloat8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 kernel void gemm_f16_nt(
@@ -181,9 +209,8 @@ kernel void gemm_f16_nt(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 128]; // 16 KiB (reinterpreted as 64x64 float C staging)
-    threadgroup half Bs[64 * 36];
-    gemm_nt_64x64_impl<half, half, simdgroup_half8x8>(X, W, bias, Y, p, As, Bs, tg, tid, sg);
+    threadgroup half shared[64 * 72]; // 9 KiB (As + Bs, aliased to 32x64 float C staging)
+    gemm_nt_64x64_impl<half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 // ============================================================================
@@ -211,8 +238,9 @@ kernel void gemm_q8_nt(
     constexpr uint BM = 64, BN = 64, BK = 32, LD = 36;
     constexpr uint TM = 4, TN = 4;
 
-    threadgroup half As[64 * 128]; // 16 KiB (reinterpreted as 64x64 float C staging)
-    threadgroup half Bs[64 * 36];
+    threadgroup half shared[64 * 72]; // 9 KiB (As + Bs, aliased to 32x64 float C staging)
+    threadgroup half *As = shared;
+    threadgroup half *Bs = shared + BM * LD;
 
     const uint m0 = tg.y * BM;
     const uint n0 = tg.x * BN;
@@ -305,26 +333,43 @@ kernel void gemm_q8_nt(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(As);
-    constexpr uint CLD = 64;
-    UNROLL for (uint i = 0; i < TM; i++)
-        UNROLL for (uint j = 0; j < TN; j++)
-            simdgroup_store(acc[i][j], Cs + (sm + i * 8) * CLD + (sn + j * 8), CLD);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool add_bias = (p.has_bias & 1u) != 0u;
+    const bool accum = (p.has_bias & 2u) != 0u;
+    const bool apply_gelu = (p.has_bias & 4u) != 0u;
 
-    const bool add_bias = (p.has_bias == 1u || p.has_bias == 3u);
-    const bool accum = (p.has_bias == 2u || p.has_bias == 3u);
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        const uint rm = idx >> 6;
-        const uint rn = idx & 63u;
-        const uint gm = m0 + rm;
-        const uint gn = n0 + rn;
-        if (gm < p.M && gn < p.N) {
-            float v = Cs[rm * CLD + rn];
-            if (add_bias) v += bias[gn];
-            const ulong out_idx = (ulong)gm * p.N + gn;
-            Y[out_idx] = accum ? (Y[out_idx] + v) : v;
+    if (!add_bias && !accum && !apply_gelu && full_m && full_n) {
+        UNROLL for (uint i = 0; i < TM; i++)
+            UNROLL for (uint j = 0; j < TN; j++)
+                simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+        return;
+    }
+
+    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(shared);
+    constexpr uint CLD = 64;
+    const uint c_row_base = (sg >> 1) * 16u;
+    UNROLL for (uint p_half = 0; p_half < 2; p_half++) {
+        UNROLL for (uint i_loc = 0; i_loc < 2; i_loc++) {
+            const uint i = p_half * 2 + i_loc;
+            UNROLL for (uint j = 0; j < TN; j++) {
+                simdgroup_store(acc[i][j], Cs + (c_row_base + i_loc * 8) * CLD + (sn + j * 8), CLD);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < 32 * 64; idx += 128) {
+            const uint rm = idx >> 6;
+            const uint rn = idx & 63u;
+            const uint gm = m0 + ((rm < 16u) ? (rm + p_half * 16u) : (rm + 16u + p_half * 16u));
+            const uint gn = n0 + rn;
+            if (gm < p.M && gn < p.N) {
+                float v = Cs[rm * CLD + rn];
+                if (add_bias) v += bias[gn];
+                if (apply_gelu) v = gelu_exact(v);
+                const ulong out_idx = (ulong)gm * p.N + gn;
+                Y[out_idx] = accum ? (Y[out_idx] + v) : v;
+            }
+        }
+        if (p_half == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -427,24 +472,13 @@ struct ElemParams {
     float alpha;
 };
 
-// Exact erf(x) approximation (Abramowitz & Stegun 7.1.26, max err < 1.5e-7)
-inline float erf_exact(float x) {
-    float sign = (x < 0.0f) ? -1.0f : 1.0f;
-    float ax = fabs(x);
-    float t = 1.0f / (1.0f + 0.3275911f * ax);
-    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
-    float y = 1.0f - poly * exp(-ax * ax);
-    return sign * y;
-}
-
 kernel void gelu_inplace(
     device float *X [[buffer(0)]],
     constant ElemParams &p [[buffer(1)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n) return;
-    float x = X[i];
-    X[i] = 0.5f * x * (1.0f + erf_exact(x * 0.7071067811865475244f));
+    X[i] = gelu_exact(X[i]);
 }
 
 kernel void silu_inplace(
@@ -1204,4 +1238,24 @@ kernel void log_scale_apply(
     float s = head_scale[h] * p.log_k;
     if (p.has_gate != 0u) s *= (1.0f + tanh(q_mod[i]));
     Q[i] *= s;
+}
+
+struct CausiloEmbPostParams { uint R, C, W, n_train; };
+kernel void causilo_emb_post(
+    device float *feat [[buffer(0)]],
+    device const float *nan_mask [[buffer(1)]],
+    device const float *missing_emb [[buffer(2)]],
+    device const float *y_emb [[buffer(3)]],
+    constant CausiloEmbPostParams &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.R * p.C * p.W;
+    if (i >= total) return;
+    const uint d = i % p.W;
+    const uint rc = i / p.W;
+    const uint r = rc / p.C;
+    float v = feat[i];
+    if (nan_mask[rc] != 0.0f) v += missing_emb[d];
+    if (r < p.n_train) v += y_emb[(ulong)r * p.W + d];
+    feat[i] = v;
 }

@@ -68,6 +68,7 @@ pub const Slice3dParams = extern struct { B: u32, L_src: u32, L_dst: u32, D: u32
 pub const Concat3dParams = extern struct { B: u32, La: u32, Lb: u32, D: u32 };
 pub const KumoColParams = extern struct { R: u32, C: u32, K: u32, n_train: u32, D: u32 };
 pub const LogScaleParams = extern struct { BL: u32, H: u32, D: u32, log_k: f32, has_gate: u32 };
+pub const CausiloEmbPostParams = extern struct { R: u32, C: u32, W: u32, n_train: u32 };
 
 // ============================================================================
 // Optional macOS Accelerate AMX (`cblas_sgemm`) dynamic loader
@@ -273,6 +274,7 @@ pub const Engine = struct {
     p_extract_kumo_col: metal.Pipeline = .{},
     p_scatter_kumo_col: metal.Pipeline = .{},
     p_log_scale_apply: metal.Pipeline = .{},
+    p_causilo_emb_post: metal.Pipeline = .{},
 
     // Active batched Metal command buffer (null when idle or on CPU)
     active_cb: ?metal.CommandBuffer = null,
@@ -335,6 +337,7 @@ pub const Engine = struct {
             eng.p_extract_kumo_col = try eng.dev.pipeline("extract_kumo_col", diag);
             eng.p_scatter_kumo_col = try eng.dev.pipeline("scatter_kumo_col", diag);
             eng.p_log_scale_apply = try eng.dev.pipeline("log_scale_apply", diag);
+            eng.p_causilo_emb_post = try eng.dev.pipeline("causilo_emb_post", diag);
         }
 
         return eng;
@@ -372,6 +375,7 @@ pub const Engine = struct {
         self.p_extract_kumo_col.deinit();
         self.p_scatter_kumo_col.deinit();
         self.p_log_scale_apply.deinit();
+        self.p_causilo_emb_post.deinit();
         self.dummy_buf.deinit();
         self.pool.destroy();
         self.dev.deinit();
@@ -551,15 +555,32 @@ pub const Engine = struct {
         accumulate: bool,
         diag: *metal.Diag,
     ) !void {
+        return self.gemmEx(x, w, bias, y, M, accumulate, false, diag);
+    }
+
+    pub fn gemmEx(
+        self: *Engine,
+        x: metal.Buffer,
+        w: Weight,
+        bias: ?metal.Buffer,
+        y: metal.Buffer,
+        M: usize,
+        accumulate: bool,
+        apply_gelu: bool,
+        diag: *metal.Diag,
+    ) !void {
         if (M == 0) return;
         const N = w.rows;
         const K = w.cols;
         if (self.dev.is_cpu) {
             self.cpuGemm(x.slice(f32)[0 .. M * K], w, if (bias) |b| b.slice(f32)[0..N] else null, y.slice(f32)[0 .. M * N], M, N, K, accumulate);
+            if (apply_gelu) try self.geluInplace(y, M * N, diag);
             return;
         }
         const enc = try self.ensureEncoder(diag);
-        const has_bias: u32 = (@as(u32, if (bias != null) 1 else 0)) | (@as(u32, if (accumulate) 2 else 0));
+        const has_bias: u32 = (@as(u32, if (bias != null) 1 else 0)) |
+            (@as(u32, if (accumulate) 2 else 0)) |
+            (@as(u32, if (apply_gelu) 4 else 0));
         if (w.dtype == .q8) {
             const qparams: GemmQ8Params = .{
                 .M = @intCast(M),
@@ -601,6 +622,10 @@ pub const Engine = struct {
 
     pub fn linear(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, accumulate: bool, diag: *metal.Diag) !void {
         return self.gemm(x, lin.w, lin.b, y, M, accumulate, diag);
+    }
+
+    pub fn linearGelu(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, diag: *metal.Diag) !void {
+        return self.gemmEx(x, lin.w, lin.b, y, M, false, true, diag);
     }
 
     pub fn layerNorm(
@@ -1221,6 +1246,56 @@ pub const Engine = struct {
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
     }
 
+    pub fn causiloEmbPost(
+        self: *Engine,
+        feat: metal.Buffer,
+        nan_mask: metal.Buffer,
+        missing_emb: metal.Buffer,
+        y_emb: metal.Buffer,
+        R: usize,
+        C: usize,
+        W: usize,
+        n_train: usize,
+        diag: *metal.Diag,
+    ) !void {
+        const total = R * C * W;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const f = feat.slice(f32);
+            const nm = nan_mask.slice(f32);
+            const me = missing_emb.slice(f32);
+            const ye = y_emb.slice(f32);
+            for (0..R) |r| {
+                const is_tr = r < n_train;
+                for (0..C) |c| {
+                    const rc = r * C + c;
+                    const is_nan = nm[rc] != 0.0;
+                    const off = rc * W;
+                    for (0..W) |d| {
+                        var v = f[off + d];
+                        if (is_nan) v += me[d];
+                        if (is_tr) v += ye[r * W + d];
+                        f[off + d] = v;
+                    }
+                }
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_causilo_emb_post);
+        enc.setBuffer(feat, 0, 0);
+        enc.setBuffer(nan_mask, 0, 1);
+        enc.setBuffer(missing_emb, 0, 2);
+        enc.setBuffer(y_emb, 0, 3);
+        enc.setValue(CausiloEmbPostParams{
+            .R = @intCast(R),
+            .C = @intCast(C),
+            .W = @intCast(W),
+            .n_train = @intCast(n_train),
+        }, 4);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
     pub fn logScaleApply(self: *Engine, q: metal.Buffer, head_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, key_len: usize, diag: *metal.Diag) !void {
         const total = BL * H * D;
         if (total == 0) return;
@@ -1812,4 +1887,117 @@ test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
     try gpu.logScaleApply(qin_g, hs_g, qm_g, 2, 4, 8, 17, &diag);
     try gpu.sync(&diag);
     for (0..2 * 4 * 8) |i| try std.testing.expect(@abs(qin_c.slice(f32)[i] - qin_g.slice(f32)[i]) < 1e-5);
+
+    // 10. Fused linearGelu (non-multiple-of-64 M/N, FP32 & FP16) and causiloEmbPost parity
+    const gM: usize = 37;
+    const gN: usize = 53;
+    const gK: usize = 32;
+    const gx_data = try std.testing.allocator.alloc(f32, gM * gK);
+    defer std.testing.allocator.free(gx_data);
+    const gw_data = try std.testing.allocator.alloc(f32, gN * gK);
+    defer std.testing.allocator.free(gw_data);
+    const gb_data = try std.testing.allocator.alloc(f32, gN);
+    defer std.testing.allocator.free(gb_data);
+    for (gx_data) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+    for (gw_data) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
+    for (gb_data) |*v| v.* = (rand.float(f32) - 0.5) * 0.3;
+
+    const gx_c = try cpu.allocF32(gM * gK, &diag);
+    defer gx_c.deinit();
+    const gx_g = try gpu.allocF32(gM * gK, &diag);
+    defer gx_g.deinit();
+    const gx_h = try gpu_f16.allocF32(gM * gK, &diag);
+    defer gx_h.deinit();
+    @memcpy(gx_c.slice(f32)[0 .. gM * gK], gx_data);
+    @memcpy(gx_g.slice(f32)[0 .. gM * gK], gx_data);
+    @memcpy(gx_h.slice(f32)[0 .. gM * gK], gx_data);
+
+    const gy_c = try cpu.allocF32(gM * gN, &diag);
+    defer gy_c.deinit();
+    const gy_g = try gpu.allocF32(gM * gN, &diag);
+    defer gy_g.deinit();
+    const gy_h = try gpu_f16.allocF32(gM * gN, &diag);
+    defer gy_h.deinit();
+
+    const gwc = try cpu.makeWeightFromF32(gw_data, gN, gK, &diag);
+    defer gwc.deinit();
+    const gwg = try gpu.makeWeightFromF32(gw_data, gN, gK, &diag);
+    defer gwg.deinit();
+    const gwh = try gpu_f16.makeWeightFromF32(gw_data, gN, gK, &diag);
+    defer gwh.deinit();
+
+    const gbc = try cpu.allocF32(gN, &diag);
+    defer gbc.deinit();
+    const gbg = try gpu.allocF32(gN, &diag);
+    defer gbg.deinit();
+    const gbh = try gpu_f16.allocF32(gN, &diag);
+    defer gbh.deinit();
+    @memcpy(gbc.slice(f32)[0..gN], gb_data);
+    @memcpy(gbg.slice(f32)[0..gN], gb_data);
+    @memcpy(gbh.slice(f32)[0..gN], gb_data);
+
+    try cpu.linearGelu(gx_c, .{ .w = gwc, .b = gbc }, gy_c, gM, &diag);
+    try gpu.linearGelu(gx_g, .{ .w = gwg, .b = gbg }, gy_g, gM, &diag);
+    try gpu_f16.linearGelu(gx_h, .{ .w = gwh, .b = gbh }, gy_h, gM, &diag);
+    try gpu.sync(&diag);
+    try gpu_f16.sync(&diag);
+
+    var num32: f64 = 0;
+    var num16: f64 = 0;
+    var den: f64 = 0;
+    for (0..gM * gN) |i| {
+        const ref: f64 = gy_c.slice(f32)[i];
+        const d32 = ref - @as(f64, gy_g.slice(f32)[i]);
+        const d16 = ref - @as(f64, gy_h.slice(f32)[i]);
+        num32 += d32 * d32;
+        num16 += d16 * d16;
+        den += ref * ref;
+    }
+    try std.testing.expect(@sqrt(num32 / (den + 1e-30)) < 1e-5);
+    try std.testing.expect(@sqrt(num16 / (den + 1e-30)) < 5e-3);
+
+    const eR: usize = 7;
+    const eC: usize = 5;
+    const eW: usize = 16;
+    const eNtr: usize = 4;
+    const ef_c = try cpu.allocF32(eR * eC * eW, &diag);
+    defer ef_c.deinit();
+    const ef_g = try gpu.allocF32(eR * eC * eW, &diag);
+    defer ef_g.deinit();
+    const enm_c = try cpu.allocF32(eR * eC, &diag);
+    defer enm_c.deinit();
+    const enm_g = try gpu.allocF32(eR * eC, &diag);
+    defer enm_g.deinit();
+    const eme_c = try cpu.allocF32(eW, &diag);
+    defer eme_c.deinit();
+    const eme_g = try gpu.allocF32(eW, &diag);
+    defer eme_g.deinit();
+    const eye_c = try cpu.allocF32(eNtr * eW, &diag);
+    defer eye_c.deinit();
+    const eye_g = try gpu.allocF32(eNtr * eW, &diag);
+    defer eye_g.deinit();
+    for (0..eR * eC * eW) |i| {
+        const v = rand.float(f32) - 0.5;
+        ef_c.slice(f32)[i] = v;
+        ef_g.slice(f32)[i] = v;
+    }
+    for (0..eR * eC) |i| {
+        const v: f32 = if (i % 3 == 0) 1.0 else 0.0;
+        enm_c.slice(f32)[i] = v;
+        enm_g.slice(f32)[i] = v;
+    }
+    for (0..eW) |i| {
+        const v = rand.float(f32);
+        eme_c.slice(f32)[i] = v;
+        eme_g.slice(f32)[i] = v;
+    }
+    for (0..eNtr * eW) |i| {
+        const v = rand.float(f32) - 0.5;
+        eye_c.slice(f32)[i] = v;
+        eye_g.slice(f32)[i] = v;
+    }
+    try cpu.causiloEmbPost(ef_c, enm_c, eme_c, eye_c, eR, eC, eW, eNtr, &diag);
+    try gpu.causiloEmbPost(ef_g, enm_g, eme_g, eye_g, eR, eC, eW, eNtr, &diag);
+    try gpu.sync(&diag);
+    for (0..eR * eC * eW) |i| try std.testing.expect(@abs(ef_c.slice(f32)[i] - ef_g.slice(f32)[i]) < 1e-6);
 }

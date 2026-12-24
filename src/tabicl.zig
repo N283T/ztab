@@ -572,8 +572,7 @@ pub const Model = struct {
 
         const dec_hid = try eng.allocF32Uninit(n_test * (D_icl * 2), diag);
         defer dec_hid.deinit();
-        try eng.linear(test_norm, self.icl_dec0, dec_hid, n_test, false, diag);
-        try eng.geluInplace(dec_hid, n_test * (D_icl * 2), diag);
+        try eng.linearGelu(test_norm, self.icl_dec0, dec_hid, n_test, diag);
 
         const out_dim = self.outDim();
         const out_buf = try eng.allocF32Uninit(n_test * out_dim, diag);
@@ -845,14 +844,12 @@ fn runMhaBlock(
 
     // 4. Optional QASSMax scaling on Q (ss_in is pre-populated with log(Lk) before the block loop -> zero sync!)
     if (blk.ssmax) |ss| {
-        try eng.linear(sc.ss_in, ss.base_fc1, sc.ss_base_hid, 1, false, diag);
-        try eng.geluInplace(sc.ss_base_hid, 64, diag);
+        try eng.linearGelu(sc.ss_in, ss.base_fc1, sc.ss_base_hid, 1, diag);
         try eng.linear(sc.ss_base_hid, ss.base_fc2, sc.ss_base_out, 1, false, diag);
 
         // query_mlp applied to each head vector [nq * nhead, D]
         const n_heads_total = nq * nhead;
-        try eng.linear(sc.q, ss.query_fc1, sc.ss_q_hid, n_heads_total, false, diag);
-        try eng.geluInplace(sc.ss_q_hid, n_heads_total * 64, diag);
+        try eng.linearGelu(sc.q, ss.query_fc1, sc.ss_q_hid, n_heads_total, diag);
         try eng.linear(sc.ss_q_hid, ss.query_fc2, sc.ss_q_out, n_heads_total, false, diag);
 
         try eng.qassmaxApply(sc.q, sc.ss_base_out, sc.ss_q_out, nq, nhead, D, diag);
@@ -871,8 +868,7 @@ fn runMhaBlock(
 
     // 7. Pre-norm FFN (Linear1 -> GELU -> Linear2) + residual
     try eng.layerNorm(out, blk.norm2.w, blk.norm2.b, sc.ff_norm, nq, E, 1e-5, diag);
-    try eng.linear(sc.ff_norm, blk.linear1, sc.ff_hid, nq, false, diag);
-    try eng.geluInplace(sc.ff_hid, nq * blk.linear1.w.rows, diag);
+    try eng.linearGelu(sc.ff_norm, blk.linear1, sc.ff_hid, nq, diag);
     try eng.linear(sc.ff_hid, blk.linear2, out, nq, true, diag);
 }
 

@@ -759,12 +759,10 @@ pub const Model = struct {
                 defer ss_qo.deinit();
 
                 ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
-                try eng.linear(ss_in, ss.base_fc1, ss_bh, 1, false, diag);
-                try eng.geluInplace(ss_bh, 64, diag);
+                try eng.linearGelu(ss_in, ss.base_fc1, ss_bh, 1, diag);
                 try eng.linear(ss_bh, ss.base_fc2, ss_bo, 1, false, diag);
 
-                try eng.linear(q_dec, ss.query_fc1, ss_qh, n_test * H_dec, false, diag);
-                try eng.geluInplace(ss_qh, n_test * H_dec * 64, diag);
+                try eng.linearGelu(q_dec, ss.query_fc1, ss_qh, n_test * H_dec, diag);
                 try eng.linear(ss_qh, ss.query_fc2, ss_qo, n_test * H_dec, false, diag);
                 try eng.qassmaxApply(q_dec, ss_bo, ss_qo, n_test, H_dec, D_dec, diag);
                 try eng.sync(diag);
@@ -1162,13 +1160,11 @@ const BlockScratch = struct {
 };
 
 fn applyQassmax(eng: *compute.Engine, q: metal.Buffer, ss: QassmaxWeights, nq: usize, nhead: usize, D: usize, sc: *const BlockScratch, diag: *metal.Diag) !void {
-    try eng.linear(sc.ss_in, ss.base_fc1, sc.ss_base_hid, 1, false, diag);
-    try eng.geluInplace(sc.ss_base_hid, 64, diag);
+    try eng.linearGelu(sc.ss_in, ss.base_fc1, sc.ss_base_hid, 1, diag);
     try eng.linear(sc.ss_base_hid, ss.base_fc2, sc.ss_base_out, 1, false, diag);
 
     const nh_total = nq * nhead;
-    try eng.linear(q, ss.query_fc1, sc.ss_q_hid, nh_total, false, diag);
-    try eng.geluInplace(sc.ss_q_hid, nh_total * 64, diag);
+    try eng.linearGelu(q, ss.query_fc1, sc.ss_q_hid, nh_total, diag);
     try eng.linear(sc.ss_q_hid, ss.query_fc2, sc.ss_q_out, nh_total, false, diag);
     try eng.qassmaxApply(q, sc.ss_base_out, sc.ss_q_out, nq, nhead, D, diag);
 }
@@ -1215,8 +1211,7 @@ fn runCrossAttnBlock(
     try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
 
     try eng.rmsNorm(out, blk.ln2, sc.ff_norm, nq, E, RMS_EPS, diag);
-    try eng.linear(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, false, diag);
-    try eng.geluInplace(sc.ff_hid, nq * blk.mlp0.w.rows, diag);
+    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
     try eng.linear(sc.ff_hid, blk.mlp2, out, nq, true, diag);
 }
 
@@ -1267,8 +1262,7 @@ fn runAggBlock(
     try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
 
     try eng.rmsNorm(out, blk.ln_mlp, sc.ff_norm, nq, E, RMS_EPS, diag);
-    try eng.linear(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, false, diag);
-    try eng.geluInplace(sc.ff_hid, nq * blk.mlp0.w.rows, diag);
+    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
     try eng.linear(sc.ff_hid, blk.mlp2, out, nq, true, diag);
 }
 
@@ -1321,8 +1315,7 @@ fn runIclBlock(
     try eng.linear(sc.attn_out, blk.out_proj, x, T, true, diag);
 
     try eng.rmsNorm(x, blk.ln_mlp, sc.ff_norm, T, E, RMS_EPS, diag);
-    try eng.linear(sc.ff_norm, blk.mlp0, sc.ff_hid, T, false, diag);
-    try eng.geluInplace(sc.ff_hid, T * blk.mlp0.w.rows, diag);
+    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, T, diag);
     try eng.linear(sc.ff_hid, blk.mlp2, x, T, true, diag);
 }
 
@@ -1334,8 +1327,7 @@ fn runPreHeadMlp(eng: *compute.Engine, m: PreHeadMlp, x: metal.Buffer, out: meta
 
     try eng.copyF32(x, out, rows * E, diag);
     try eng.rmsNorm(x, m.norm, norm_buf, rows, E, RMS_EPS, diag);
-    try eng.linear(norm_buf, m.mlp0, hid_buf, rows, false, diag);
-    try eng.geluInplace(hid_buf, rows * d_ff, diag);
+    try eng.linearGelu(norm_buf, m.mlp0, hid_buf, rows, diag);
     try eng.linear(hid_buf, m.mlp2, out, rows, true, diag);
     try eng.sync(diag);
 }

@@ -40,11 +40,11 @@ uv run --with torch --with safetensors --with numpy --with scikit-learn --with p
 ## Module Map
 
 - `src/metal.zig` — Self-contained Apple Metal runtime via `dlopen` + `objc_msgSend` (MSL 3.1, `fastMathEnabled = false`) + 64-byte aligned CPU fallback.
-- `src/shaders/ops.metal` — Metal kernels: `gemm_f32_nt`, `gemm_f16_nt`, `gemm_bf16_nt` (`bfloat4`), `gemm_q8_nt` (`char4` + `half` MMA), `layer_norm` (separate `s_sum`/`s_vsum` arrays), `rms_norm` (optional `clamp_eps`), `gelu_inplace`, `silu_inplace`, `relu_inplace`, `add_scaled`, `swiglu_mul`, `rope_1d`, `qassmax_apply` (modes 0/1/2), `sdpa_batched`, generalized FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}`, zero-sync layout/scaling kernels (`copy_f32`, `broadcast_rows`, `slice_3d_prefix`, `concat_3d_tokens`, `split_3d_tokens`, `extract_kumo_col`, `scatter_kumo_col`, `log_scale_apply`), `transpose_rce`, `slice_kv_heads`.
-- `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|f16|bf16|q8`), persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, Metal-vs-CPU parity unit tests.
+- `src/shaders/ops.metal` — Metal kernels: 9 KiB shared / 2-pass `Cs` GEMM (`gemm_f32_nt`, `gemm_f16_nt`, `gemm_bf16_nt`, `gemm_q8_nt` w/ direct global store & fused `apply_gelu`), `layer_norm` (separate `s_sum`/`s_vsum` arrays), `rms_norm` (optional `clamp_eps`), `gelu_inplace`, `silu_inplace`, `relu_inplace`, `add_scaled`, `swiglu_mul`, `rope_1d`, `qassmax_apply` (modes 0/1/2), `sdpa_batched`, generalized FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}`, zero-sync layout/embedding kernels (`copy_f32`, `broadcast_rows`, `slice_3d_prefix`, `concat_3d_tokens`, `split_3d_tokens`, `extract_kumo_col`, `scatter_kumo_col`, `log_scale_apply`, `causilo_emb_post`), `transpose_rce`, `slice_kv_heads`.
+- `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|f16|bf16|q8`), `linearGelu`, `causiloEmbPost`, persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, Metal-vs-CPU parity unit tests.
 - `src/safetensors.zig` — Zero-copy `mmap` `.safetensors` loader (single & sharded) with `__metadata__` JSON support and `f16`/`f32` conversion helpers.
 - `src/csv.zig` — Pure-Zig CSV/TSV parser with NaN handling and canonical categorical/label encoding.
-- `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig` — Pure-Zig classic ML suite (`xgb`, `catboost`, `rf`, `et` parallelized via `compute.Pool`; `mlp` SIMD `@Vector(8, f32)`).
+- `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig` — Pure-Zig classic ML suite (`lgbm` auto-1t for `<20k` cells; `xgb`, `catboost`, `rf`, `et`, `mlp` parallelized via `compute.Pool`; `mlp` SIMD `@Vector(8, f32)`).
 - `src/prior.zig` — Pure-Zig NanoTabICL SCM synthetic tabular dataset generator.
 - `src/tabicl.zig` — TabICL v2 & NanoTabICLv2 Classifier & Regressor.
 - `src/tabpfn.zig`, `src/tabpfn_v26.zig` — TabPFN v3.5 & v2.6.

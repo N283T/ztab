@@ -560,22 +560,25 @@ pub fn main(init: std.process.Init) !void {
     // Classic ML dispatch
     switch (opts.model) {
         .lgbm => {
-            const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
-            defer pool.destroy();
+            var pool: ?*ztab.compute.Pool = null;
+            defer if (pool) |p| p.destroy();
             var booster: ztab.lgbm.Booster = undefined;
             var owned_map: ?ztab.csv.CategoryMap = null;
             defer if (owned_map) |*m| m.deinit();
             if (opts.lgbm_load) |mpath| {
+                pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
                 booster = try ztab.lgbm.Booster.loadTxt(allocator, mpath);
             } else {
                 const tp = tr_path orelse return error.MissingTrainCsv;
                 var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
                 owned_map = loaded_tr.owned_map;
                 defer loaded_tr.table.deinit();
+                const auto_threads: usize = if (loaded_tr.table.n_rows * loaded_tr.table.n_features < 20_000) 1 else 8;
+                pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else auto_threads);
                 const y_tr = loaded_tr.table.y orelse return error.TargetColumnNotFound;
                 const obj: ztab.lgbm.Objective = if (!is_clf) .regression else if (loaded_tr.table.n_classes <= 2) .binary else .multiclass;
                 const t0 = nowMs();
-                booster = try ztab.lgbm.train(allocator, pool, loaded_tr.table.x, y_tr, loaded_tr.table.n_rows, loaded_tr.table.n_features, .{
+                booster = try ztab.lgbm.train(allocator, pool.?, loaded_tr.table.x, y_tr, loaded_tr.table.n_rows, loaded_tr.table.n_features, .{
                     .objective = obj,
                     .num_class = if (obj == .multiclass) loaded_tr.table.n_classes else 1,
                     .num_iterations = opts.n_estimators,
@@ -595,7 +598,7 @@ pub fn main(init: std.process.Init) !void {
                 const out_dim = booster.num_tree_per_iteration;
                 const preds = try allocator.alloc(f32, loaded_te.table.n_rows * out_dim);
                 const t0 = nowMs();
-                booster.predict(pool, loaded_te.table.x, loaded_te.table.n_rows, loaded_te.table.n_features, preds, false);
+                booster.predict(pool.?, loaded_te.table.x, loaded_te.table.n_rows, loaded_te.table.n_features, preds, false);
                 std.debug.print("ztab lgbm predicted {d} rows in {d}ms\n", .{ loaded_te.table.n_rows, nowMs() - t0 });
                 if (loaded_te.table.y) |yt| printMetrics(yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
                 if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, preds, loaded_te.table.n_rows, out_dim, is_clf);
@@ -739,6 +742,8 @@ pub fn main(init: std.process.Init) !void {
                     lm.predict(loaded_te.table.x, n_te, p64);
                 },
                 .mlp => {
+                    const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+                    defer pool.destroy();
                     const obj: ztab.mlp.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
                     var mm = try ztab.mlp.train(allocator, loaded_tr.table.x, y_tr, n_tr, nf, .{
                         .objective = obj,
@@ -747,7 +752,7 @@ pub fn main(init: std.process.Init) !void {
                         .epochs = opts.epochs,
                         .lr = if (opts.learning_rate == 0.1) 3e-3 else opts.learning_rate,
                         .seed = opts.seed,
-                    });
+                    }, pool);
                     defer mm.deinit();
                     out_dim = mm.out_dim;
                     p64 = try allocator.alloc(f64, n_te * out_dim);

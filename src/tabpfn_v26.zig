@@ -405,8 +405,7 @@ pub const Model = struct {
         if (self.feat_enc2) |enc2| {
             const hid = try eng.allocF32Uninit(Ri * G * self.feat_enc0.w.rows, diag);
             defer hid.deinit();
-            try eng.linear(feat_in, self.feat_enc0, hid, Ri * G, false, diag);
-            try eng.geluInplace(hid, Ri * G * self.feat_enc0.w.rows, diag);
+            try eng.linearGelu(feat_in, self.feat_enc0, hid, Ri * G, diag);
             try eng.linear(hid, enc2, feat_emb, Ri * G, false, diag);
             try eng.sync(diag);
         } else {
@@ -494,6 +493,18 @@ pub const Model = struct {
             defer v_buf.deinit();
             const a_out = try eng.allocF32Uninit(n_cells * E, diag);
             defer a_out.deinit();
+            const q_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+            defer q_tr_all.deinit();
+            const k_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+            defer k_tr_all.deinit();
+            const v_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+            defer v_tr_all.deinit();
+            const o_tr_all = try eng.allocF32Uninit(C_tot * N_eval * E, diag);
+            defer o_tr_all.deinit();
+            const q_te_all = try eng.allocF32Uninit(C_tot * @max(n_test, 1) * E, diag);
+            defer q_te_all.deinit();
+            const o_te_all = try eng.allocF32Uninit(C_tot * @max(n_test, 1) * E, diag);
+            defer o_te_all.deinit();
             const k_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
             defer k_mqa.deinit();
             const v_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
@@ -512,52 +523,31 @@ pub const Model = struct {
                 try eng.linear(a_out, blk.row_o, x_rce, n_cells, true, diag);
                 try eng.rmsNorm(x_rce, blk.ln_mha1, x_rce, n_cells, E, RMS_EPS, diag);
 
-                // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention between cells
+                // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention between cells (fully batched B=C_tot!)
                 try eng.transposeRce(x_rce, x_cre, R, C_tot, E, diag);
                 try eng.linear(x_cre, blk.col_q, q_buf, n_cells, false, diag);
                 try eng.linear(x_cre, blk.col_k, k_buf, n_cells, false, diag);
                 try eng.linear(x_cre, blk.col_v, v_buf, n_cells, false, diag);
 
-                // Train+thinking rows [0..N_eval] attend to [0..N_eval] with full H=3 heads;
-                // Test rows [N_eval..R] attend to [0..N_eval] with MQA head-0 ONLY!
-                // Using sdpaBatched per-column? Wait: B=C_tot, so rows are strided by R per column!
-                // Even cleaner: run full H=3 SDPA with k_limit=N_eval for ALL rows? NO, test rows use head-0 ONLY!
-                // Since C_tot is small and batching is clean, run train rows [c, 0..N_eval] via sub-slice OR
-                // run one MQA SDPA over all R rows into a_out, and overwrite train rows? Wait: sub-batching per c is only C_tot calls!
-                // Actually, let's keep it 100% zero-sync with 2 clean batched calls:
-                // 1) Extract train K/V [C_tot, N_eval, H*D] and test Q [C_tot, n_test, H*D], OR simply pass k_limit=N_eval!
-                // Wait: in sdpa_batched, Q/K/V have shape [B, L, H, D] with stride L*H*D per batch!
-                // For train rows: Q_tr is [C_tot, N_eval, H, D], K_tr is [C_tot, N_eval, H, D]!
-                // Let's check: if we run per-column sub-buffers for train [0..N_eval] and test [N_eval..R],
-                // that's just C_tot Metal dispatches (zero sync, same command encoder)!
-                for (0..C_tot) |c| {
-                    const col_base = c * R * E * @sizeOf(f32);
-                    const tr_bytes = N_eval * E * @sizeOf(f32);
-                    const q_tr = q_buf.sub(col_base, tr_bytes);
-                    const k_tr = k_buf.sub(col_base, tr_bytes);
-                    const v_tr = v_buf.sub(col_base, tr_bytes);
-                    const o_tr = a_out.sub(col_base, tr_bytes);
-                    try eng.sdpaBatched(q_tr, k_tr, v_tr, o_tr, 1, N_eval, N_eval, H, H, D, scale, 0, diag);
-
-                    if (n_test > 0) {
-                        const te_bytes = n_test * E * @sizeOf(f32);
-                        const q_te = q_buf.sub(col_base + tr_bytes, te_bytes);
-                        const o_te = a_out.sub(col_base + tr_bytes, te_bytes);
-                        const km = k_mqa.sub(c * N_eval * D * @sizeOf(f32), N_eval * D * @sizeOf(f32));
-                        const vm = v_mqa.sub(c * N_eval * D * @sizeOf(f32), N_eval * D * @sizeOf(f32));
-                        try eng.sliceKvHeads(k_tr, km, N_eval, E, D, diag);
-                        try eng.sliceKvHeads(v_tr, vm, N_eval, E, D, diag);
-                        try eng.sdpaBatched(q_te, km, vm, o_te, 1, n_test, N_eval, H, 1, D, scale, 0, diag);
-                    }
+                if (n_test > 0) {
+                    try eng.split3dTokens(q_buf, q_tr_all, q_te_all, C_tot, N_eval, n_test, E, diag);
+                    try eng.slice3dPrefix(k_buf, k_tr_all, C_tot, R, N_eval, E, diag);
+                    try eng.slice3dPrefix(v_buf, v_tr_all, C_tot, R, N_eval, E, diag);
+                    try eng.sdpaBatched(q_tr_all, k_tr_all, v_tr_all, o_tr_all, C_tot, N_eval, N_eval, H, H, D, scale, 0, diag);
+                    try eng.sliceKvHeads(k_tr_all, k_mqa, C_tot * N_eval, E, D, diag);
+                    try eng.sliceKvHeads(v_tr_all, v_mqa, C_tot * N_eval, E, D, diag);
+                    try eng.sdpaBatched(q_te_all, k_mqa, v_mqa, o_te_all, C_tot, n_test, N_eval, H, 1, D, scale, 0, diag);
+                    try eng.concat3dTokens(o_tr_all, o_te_all, a_out, C_tot, N_eval, n_test, E, diag);
+                } else {
+                    try eng.sdpaBatched(q_buf, k_buf, v_buf, a_out, C_tot, R, R, H, H, D, scale, 0, diag);
                 }
 
                 try eng.linear(a_out, blk.col_o, x_cre, n_cells, true, diag);
                 try eng.rmsNorm(x_cre, blk.ln_mha2, x_cre, n_cells, E, RMS_EPS, diag);
 
-                // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & MLP + Post-RMSNorm
+                // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & fused MLP + Post-RMSNorm
                 try eng.transposeRce(x_cre, x_rce, C_tot, R, E, diag);
-                try eng.linear(x_rce, blk.mlp0, ff_hid, n_cells, false, diag);
-                try eng.geluInplace(ff_hid, n_cells * (E * 2), diag);
+                try eng.linearGelu(x_rce, blk.mlp0, ff_hid, n_cells, diag);
                 try eng.linear(ff_hid, blk.mlp2, x_rce, n_cells, true, diag);
                 try eng.rmsNorm(x_rce, blk.ln_mlp, x_rce, n_cells, E, RMS_EPS, diag);
             }
@@ -581,8 +571,7 @@ pub const Model = struct {
         const out_dim = self.outDim();
         const out_buf = try eng.allocF32Uninit(n_test * out_dim, diag);
         defer out_buf.deinit();
-        try eng.linear(test_y_emb, self.out0, hid_out, n_test, false, diag);
-        try eng.geluInplace(hid_out, n_test * (E * 2), diag);
+        try eng.linearGelu(test_y_emb, self.out0, hid_out, n_test, diag);
         try eng.linear(hid_out, self.out2, out_buf, n_test, false, diag);
         try eng.sync(diag);
 

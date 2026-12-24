@@ -149,12 +149,11 @@ pub const Config = struct {
 pub const Model = struct {
     allocator: Allocator,
     cfg: Config,
-    // Feature embedding (host)
+    // Feature embedding (host frequencies/target + FP32 GPU projection/missing)
     freq: []f32, // [16]
     rank_freq: []f32, // [4]
-    emb_proj_w: []f32, // [W, 41]
-    emb_proj_b: []f32, // [W]
-    emb_missing: []f32, // [W]
+    emb_proj: compute.Linear, // [W, 41] (FP32 GPU weight + bias)
+    emb_missing_gpu: metal.Buffer, // [W]
     emb_target_w: []f32, // [W, C or 1]
     emb_target_b: []f32, // [W]
     // Column & row stacks
@@ -205,12 +204,14 @@ pub const Model = struct {
         errdefer allocator.free(freq);
         const rank_freq = (try store.readF32Alloc(allocator, "feature_embedding.rank_frequencies")).data;
         errdefer allocator.free(rank_freq);
-        const emb_proj_w = (try store.readF32Alloc(allocator, "feature_embedding.projection.weight")).data;
-        errdefer allocator.free(emb_proj_w);
-        const emb_proj_b = (try store.readF32Alloc(allocator, "feature_embedding.projection.bias")).data;
-        errdefer allocator.free(emb_proj_b);
-        const emb_missing = (try store.readF32Alloc(allocator, "feature_embedding.missing")).data;
-        errdefer allocator.free(emb_missing);
+        const emb_proj_w_f32 = (try store.readF32Alloc(allocator, "feature_embedding.projection.weight")).data;
+        defer allocator.free(emb_proj_w_f32);
+        const emb_proj_w_gpu = try eng.makeWeightFromF32(emb_proj_w_f32, cfg.width, ENCODED_DIM, diag);
+        errdefer emb_proj_w_gpu.deinit();
+        const emb_proj_b_gpu = try eng.loadF32Tensor(&store, "feature_embedding.projection.bias", diag);
+        errdefer emb_proj_b_gpu.deinit();
+        const emb_missing_gpu = try eng.loadF32Tensor(&store, "feature_embedding.missing", diag);
+        errdefer emb_missing_gpu.deinit();
         const emb_target_w = (try store.readF32Alloc(allocator, "feature_embedding.target.projection.weight")).data;
         errdefer allocator.free(emb_target_w);
         const emb_target_b = (try store.readF32Alloc(allocator, "feature_embedding.target.projection.bias")).data;
@@ -293,9 +294,8 @@ pub const Model = struct {
             .cfg = cfg,
             .freq = freq,
             .rank_freq = rank_freq,
-            .emb_proj_w = emb_proj_w,
-            .emb_proj_b = emb_proj_b,
-            .emb_missing = emb_missing,
+            .emb_proj = .{ .w = emb_proj_w_gpu, .b = emb_proj_b_gpu },
+            .emb_missing_gpu = emb_missing_gpu,
             .emb_target_w = emb_target_w,
             .emb_target_b = emb_target_b,
             .col_layers = col_layers,
@@ -314,9 +314,8 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         self.allocator.free(self.freq);
         self.allocator.free(self.rank_freq);
-        self.allocator.free(self.emb_proj_w);
-        self.allocator.free(self.emb_proj_b);
-        self.allocator.free(self.emb_missing);
+        self.emb_proj.deinit();
+        self.emb_missing_gpu.deinit();
         self.allocator.free(self.emb_target_w);
         self.allocator.free(self.emb_target_b);
         for (self.col_layers) |l| l.deinit(self.allocator);
@@ -357,107 +356,151 @@ pub const Model = struct {
         const pred_W = W * ROW_LATENTS;
         const two_pi: f32 = 2.0 * std.math.pi;
 
-        // 1. Fit per-column sorted finite ECDF context on train rows
-        const sorted_buf = try self.allocator.alloc(f32, n_train);
-        defer self.allocator.free(sorted_buf);
+        // 1. Fit per-column sorted finite ECDF context on train rows (parallel across columns)
+        const sorted_all = try self.allocator.alloc(f32, C * @max(n_train, 1));
+        defer self.allocator.free(sorted_all);
         const ranks = try self.allocator.alloc(f32, R * C);
         defer self.allocator.free(ranks);
 
-        for (0..C) |c| {
-            var nf: usize = 0;
-            for (0..n_train) |r| {
-                const v = x_all[r * C + c];
-                if (std.math.isFinite(v)) {
-                    sorted_buf[nf] = v;
-                    nf += 1;
-                }
-            }
-            std.sort.pdq(f32, sorted_buf[0..nf], {}, std.sort.asc(f32));
-            const sv = sorted_buf[0..nf];
-            for (0..R) |r| {
-                const q = x_all[r * C + c];
-                if (!std.math.isFinite(q) or nf == 0) {
-                    ranks[r * C + c] = std.math.nan(f32);
-                } else {
-                    var lo: usize = 0;
-                    var hi: usize = nf;
-                    while (lo < hi) {
-                        const mid = lo + ((hi - lo) >> 1);
-                        if (sv[mid] < q) lo = mid + 1 else hi = mid;
+        {
+            const RankCtx = struct {
+                x_all: []const f32,
+                sorted_all: []f32,
+                ranks: []f32,
+                n_train: usize,
+                R: usize,
+                C: usize,
+                stride: usize,
+            };
+            eng.pool.parallelFor(C, 1, RankCtx{
+                .x_all = x_all,
+                .sorted_all = sorted_all,
+                .ranks = ranks,
+                .n_train = n_train,
+                .R = R,
+                .C = C,
+                .stride = @max(n_train, 1),
+            }, struct {
+                fn run(ctx: RankCtx, c0: usize, c1: usize) void {
+                    for (c0..c1) |c| {
+                        const sb = ctx.sorted_all[c * ctx.stride .. (c + 1) * ctx.stride];
+                        var nf: usize = 0;
+                        for (0..ctx.n_train) |r| {
+                            const v = ctx.x_all[r * ctx.C + c];
+                            if (std.math.isFinite(v)) {
+                                sb[nf] = v;
+                                nf += 1;
+                            }
+                        }
+                        std.sort.pdq(f32, sb[0..nf], {}, std.sort.asc(f32));
+                        const sv = sb[0..nf];
+                        for (0..ctx.R) |r| {
+                            const q = ctx.x_all[r * ctx.C + c];
+                            if (!std.math.isFinite(q) or nf == 0) {
+                                ctx.ranks[r * ctx.C + c] = std.math.nan(f32);
+                            } else {
+                                var lo: usize = 0;
+                                var hi: usize = nf;
+                                while (lo < hi) {
+                                    const mid = lo + ((hi - lo) >> 1);
+                                    if (sv[mid] < q) lo = mid + 1 else hi = mid;
+                                }
+                                const left = lo;
+                                lo = left;
+                                hi = nf;
+                                while (lo < hi) {
+                                    const mid = lo + ((hi - lo) >> 1);
+                                    if (sv[mid] <= q) lo = mid + 1 else hi = mid;
+                                }
+                                const right = lo;
+                                ctx.ranks[r * ctx.C + c] = @as(f32, @floatFromInt(left + right)) * 0.5 / @as(f32, @floatFromInt(nf));
+                            }
+                        }
                     }
-                    const left = lo;
-                    lo = left;
-                    hi = nf;
-                    while (lo < hi) {
-                        const mid = lo + ((hi - lo) >> 1);
-                        if (sv[mid] <= q) lo = mid + 1 else hi = mid;
-                    }
-                    const right = lo;
-                    ranks[r * C + c] = @as(f32, @floatFromInt(left + right)) * 0.5 / @as(f32, @floatFromInt(nf));
                 }
-            }
+            }.run);
         }
 
-        // 2. FeatureEmbedding -> features [R, C, W]
+        // 2. FeatureEmbedding -> features [R, C, W] (parallel host encode + GPU GEMM + causiloEmbPost, zero extra sync!)
         const feat_buf = try eng.allocF32Uninit(R * C * W, diag);
         defer feat_buf.deinit();
-        {
-            const fdst = feat_buf.slice(f32);
-            var enc: [ENCODED_DIM]f32 = undefined;
-            const y_emb = try self.allocator.alloc(f32, n_train * W);
-            defer self.allocator.free(y_emb);
-            self.evalTargetEmb(self.emb_target_w, self.emb_target_b, W, y_train[0..n_train], y_emb);
-
-            for (0..R) |r| {
-                const is_tr = r < n_train;
-                for (0..C) |c| {
-                    const raw = x_all[r * C + c];
-                    const is_nan = std.math.isNan(raw);
-                    const val: f32 = if (std.math.isFinite(raw)) raw else 0.0;
-                    const rk = ranks[r * C + c];
-                    const rk_fin = std.math.isFinite(rk);
-                    const rk_v: f32 = if (rk_fin) rk else 0.0;
-
-                    for (0..FOURIER_FREQS) |i| {
-                        if (is_nan) {
-                            enc[i] = 0.0;
-                            enc[FOURIER_FREQS + i] = 0.0;
-                        } else {
-                            const ph = two_pi * val * self.freq[i];
-                            enc[i] = @sin(ph);
-                            enc[FOURIER_FREQS + i] = @cos(ph);
-                        }
-                    }
-                    enc[2 * FOURIER_FREQS] = val;
-                    const rbase = 2 * FOURIER_FREQS + 1;
-                    for (0..ECDF_FREQS) |i| {
-                        if (!rk_fin) {
-                            enc[rbase + i] = 0.0;
-                            enc[rbase + ECDF_FREQS + i] = 0.0;
-                        } else {
-                            const ph = two_pi * rk_v * self.rank_freq[i];
-                            enc[rbase + i] = @sin(ph);
-                            enc[rbase + ECDF_FREQS + i] = @cos(ph);
-                        }
-                    }
-
-                    const out_v = fdst[(r * C + c) * W .. (r * C + c + 1) * W];
-                    for (0..W) |d| {
-                        var acc = self.emb_proj_b[d];
-                        const wd = self.emb_proj_w[d * ENCODED_DIM .. (d + 1) * ENCODED_DIM];
-                        for (0..ENCODED_DIM) |j| acc += wd[j] * enc[j];
-                        if (is_nan) acc += self.emb_missing[d];
-                        if (is_tr) acc += y_emb[r * W + d];
-                        out_v[d] = acc;
-                    }
-                }
-            }
-        }
-
-        // 3. 8 Paired Column + Row Layers
         const rows_buf = try eng.allocF32Uninit(R * pred_W, diag);
         defer rows_buf.deinit();
         {
+            const enc_buf = try eng.allocF32Uninit(R * C * ENCODED_DIM, diag);
+            defer enc_buf.deinit();
+            const nan_mask_buf = try eng.allocF32Uninit(R * C, diag);
+            defer nan_mask_buf.deinit();
+            const y_emb_buf = try eng.allocF32Uninit(@max(n_train, 1) * W, diag);
+            defer y_emb_buf.deinit();
+            if (n_train > 0) {
+                self.evalTargetEmb(self.emb_target_w, self.emb_target_b, W, y_train[0..n_train], y_emb_buf.slice(f32)[0 .. n_train * W]);
+            }
+
+            const EncCtx = struct {
+                x_all: []const f32,
+                ranks: []const f32,
+                freq: []const f32,
+                rank_freq: []const f32,
+                enc_dst: []f32,
+                nan_dst: []f32,
+                C: usize,
+                two_pi: f32,
+            };
+            eng.pool.parallelFor(R, 8, EncCtx{
+                .x_all = x_all,
+                .ranks = ranks,
+                .freq = self.freq,
+                .rank_freq = self.rank_freq,
+                .enc_dst = enc_buf.slice(f32),
+                .nan_dst = nan_mask_buf.slice(f32),
+                .C = C,
+                .two_pi = two_pi,
+            }, struct {
+                fn run(ctx: EncCtx, r0: usize, r1: usize) void {
+                    for (r0..r1) |r| {
+                        for (0..ctx.C) |c| {
+                            const rc = r * ctx.C + c;
+                            const raw = ctx.x_all[rc];
+                            const is_nan = std.math.isNan(raw);
+                            ctx.nan_dst[rc] = if (is_nan) 1.0 else 0.0;
+                            const val: f32 = if (std.math.isFinite(raw)) raw else 0.0;
+                            const rk = ctx.ranks[rc];
+                            const rk_fin = std.math.isFinite(rk);
+                            const rk_v: f32 = if (rk_fin) rk else 0.0;
+                            const enc = ctx.enc_dst[rc * ENCODED_DIM .. (rc + 1) * ENCODED_DIM];
+
+                            for (0..FOURIER_FREQS) |i| {
+                                if (is_nan) {
+                                    enc[i] = 0.0;
+                                    enc[FOURIER_FREQS + i] = 0.0;
+                                } else {
+                                    const ph = ctx.two_pi * val * ctx.freq[i];
+                                    enc[i] = @sin(ph);
+                                    enc[FOURIER_FREQS + i] = @cos(ph);
+                                }
+                            }
+                            enc[2 * FOURIER_FREQS] = val;
+                            const rbase = 2 * FOURIER_FREQS + 1;
+                            for (0..ECDF_FREQS) |i| {
+                                if (!rk_fin) {
+                                    enc[rbase + i] = 0.0;
+                                    enc[rbase + ECDF_FREQS + i] = 0.0;
+                                } else {
+                                    const ph = ctx.two_pi * rk_v * ctx.rank_freq[i];
+                                    enc[rbase + i] = @sin(ph);
+                                    enc[rbase + ECDF_FREQS + i] = @cos(ph);
+                                }
+                            }
+                        }
+                    }
+                }
+            }.run);
+
+            try eng.linear(enc_buf, self.emb_proj, feat_buf, R * C, false, diag);
+            try eng.causiloEmbPost(feat_buf, nan_mask_buf, self.emb_missing_gpu, y_emb_buf, R, C, W, n_train, diag);
+
+            // 3. 8 Paired Column + Row Layers (same command buffer, zero extra sync!)
             const max_seq_cr = @max(@max(R, M_col), ROW_LATENTS + C);
             const cr_sc = try CausiloScratch.init(eng, @max(C, R), max_seq_cr, @max(n_train, @max(M_col, ROW_LATENTS + C)), W, @max(COL_HEADS, ROW_HEADS), W * 2, diag);
             defer cr_sc.deinit();
@@ -609,8 +652,7 @@ pub const Model = struct {
 
             const hid = try eng.allocF32Uninit(n_test * (pred_W * 2), diag);
             defer hid.deinit();
-            try eng.linear(t_norm, self.head_hidden, hid, n_test, false, diag);
-            try eng.geluInplace(hid, n_test * (pred_W * 2), diag);
+            try eng.linearGelu(t_norm, self.head_hidden, hid, n_test, diag);
 
             const out_buf = try eng.allocF32Uninit(n_test * out_dim, diag);
             defer out_buf.deinit();
@@ -829,8 +871,7 @@ fn runCausiloAttn(
 
     if (attn.scaling) |bs| {
         const n_ht = nq * H;
-        try eng.linear(sc.q, bs.content0, sc.cnt_hid, n_ht, false, diag);
-        try eng.geluInplace(sc.cnt_hid, n_ht * 64, diag);
+        try eng.linearGelu(sc.q, bs.content0, sc.cnt_hid, n_ht, diag);
         try eng.linear(sc.cnt_hid, bs.content2, sc.cnt_out, n_ht, false, diag);
         try eng.qassmaxApplyMode(sc.q, len_gain_opt.?, sc.cnt_out, nq, H, hd, 2, diag);
     }
