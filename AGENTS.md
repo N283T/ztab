@@ -2,15 +2,19 @@
 
 ## Project Overview
 
-`ztab` is a standalone multi-model tabular ML & foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`), with **zero Python, PyTorch, LightGBM, XGBoost, or Xcode CLI runtime dependencies**:
+`ztab` (`v0.2.0`) is a standalone multi-model tabular DataFrame, classic ML, and foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`), with a versioned C-ABI shared library (`libztab.{dylib,so}`, `ABI_VERSION = 1`) and a `scikit-learn`-compatible Python package (`python/ztab/`):
 
-- **Classic ML (pure Zig)**:
+- **DataFrame (`src/df.zig` + sibling `../zbiokit-commons`)**: Pure-Zig columnar DataFrame with CSV/TSV, Apache Parquet (Snappy), Arrow IPC/Feather v2, `.npy`/`.npz` I/O, `select`/`drop`/`rename`/`slice`/`head`/`tail`/`filter`/`sortBy`/`groupByAgg`/`join`/`describe`/`formatTable`/`toTable`, plus CLI `--df-info`, `--df-convert`, and auto-format `--train`/`--test`.
+- **Classic ML, Unsupervised & Preprocessing (pure Zig)**:
   - `lgbm` — Histogram leaf-wise GBDT trainer, multi-threaded inference, bidirectional official LightGBM `.txt` compatibility.
   - `xgb` — Depth-wise histogram GBDT trainer (L1/L2/gamma, `default_left` NaN routing) + bidirectional official XGBoost 3.x JSON compatibility.
   - `catboost` — Symmetric oblivious decision trees (branchless bitmask inference) + CatBoost-style JSON import/export.
   - `rf`, `et` — Random Forest & ExtraTrees (Gini/MSE, NaN routing, ExtraTrees OOB bootstrap p-value check).
-  - `ridge`, `logreg` — Exact `f64` Cholesky Ridge & Nesterov accelerated L2 binary/multiclass softmax.
+  - `ridge`, `logreg`, `lasso`, `elasticnet` — Exact `f64` Cholesky Ridge, Nesterov accelerated L2 LogReg, and coordinate-descent Lasso/ElasticNet.
+  - `nb`, `knn`, `svm` — GaussianNB, parallel SIMD KNN, and Platt-SMO SVC/SVR (linear/RBF, binary/OvR).
   - `mlp` — Trainable Tabular ResNet-MLP (missingness indicators, LayerNorm, SiLU, analytical backprop, AdamW + cosine LR).
+  - `pca`, `kmeans`, `dbscan` — Jacobi PCA/TruncatedSVD, parallel SIMD k-means++, and DBSCAN.
+  - `metrics` & `preprocess` — ROC-AUC, PR-AUC, F1, LogLoss, R²/RMSE/MAE, KFold/StratifiedKFold (`--cv <K>`), Standard/MinMax/RobustScaler, SimpleImputer, QuantileTransformer, OneHotEncoder, TargetEncoder, PolynomialFeatures.
 - **Tabular Foundation Models & Prior (Metal + CPU, FP32/FP16/BF16/Q8)**:
   - `tabicl` / `nanotabicl` — TabICL v2 & NanoTabICLv2 (+ pure-Zig SCM causal-graph synthetic prior generator `--gen-prior`).
   - `tabpfn` — Unified TabPFN v3.5 (835 MB direct `.safetensors`, 160-class + 5000-bucket regression).
@@ -23,8 +27,9 @@
 ```bash
 zig build -Doptimize=ReleaseFast
 zig build test --summary all
-zig fmt --check build.zig build.zig.zon src/*.zig
+zig fmt --check build.zig build.zig.zon src/
 zig build -Dtarget=x86_64-linux-gnu   # verify cross-compile (then rebuild native ReleaseFast!)
+PYTHONPATH=python uv run --no-project --with numpy --with cffi --with pytest --with scikit-learn --with pandas --with pyarrow pytest python/tests/test_ztab.py -v -s
 
 # Oracles (via uv)
 DYLD_LIBRARY_PATH="$(uv run --with torch python3 -c "import pathlib, torch; print(pathlib.Path(torch.__file__).parent / 'lib')")" \
@@ -45,8 +50,11 @@ uv run --with torch --with safetensors --with numpy --with scikit-learn --with p
 - `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|f16|bf16|q8`, `--profile`, `--bench-kernels`, `--no-mpp`), shape/dtype-aware MPP GEMM & hybrid SDPA dispatch, `sdpaBatchedActOut`, `actElemSize`, mixed-precision FP16 AMP & layout helpers, `splitKvRopeRmsNorm`, `qRopeRmsNormScale`, persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, Metal-vs-CPU parity unit tests.
 - `formal/ZtabFormal.lean` — Zero-dependency Lean 4.36.0 proofs (0 warnings, 0 `sorry`) verifying RMSNorm-weight folding, RoPE norm preservation & scalar commutation, online softmax / Split-K merge, Kumo-Large batch fusion, shared-memory tile aliasing/disjointness, `diag(α)` scaling, MPP register-only rescaling (`mpp_sdpa_register_rescale`), and single-CB composition / `col_to_row_cls` bijection (`pipeline_stage_compose_assoc`, `col_to_row_cls_bounds_and_injective`, `col_to_row_cls_src_disjoint`).
 - `src/safetensors.zig` — Zero-copy `mmap` `.safetensors` loader (single & sharded) with `__metadata__` JSON support and `f16`/`f32` conversion helpers.
-- `src/csv.zig` — Pure-Zig CSV/TSV parser with NaN handling and canonical categorical/label encoding.
-- `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig` — Pure-Zig classic ML suite (`lgbm` auto-1t for `<20k` cells; `xgb`, `catboost`, `rf`, `et`, `mlp` parallelized via `compute.Pool`; `mlp` SIMD `@Vector(8, f32)`).
+- `src/csv.zig`, `src/df.zig` — Pure-Zig CSV/TSV parser and columnar DataFrame (Parquet/Arrow IPC/Feather/NPY/NPZ via `zbiokit-commons`, Pandas/Polars-style ops, `toTable`).
+- `src/metrics.zig`, `src/preprocess.zig` — Classification/regression metrics, deterministic KFold/StratifiedKFold, scalers, imputers, encoders, and polynomial features.
+- `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig`, `src/classic_ml.zig`, `src/unsupervised.zig` — Pure-Zig classic ML & unsupervised suite (`lgbm` auto-1t for `<20k` cells; `xgb`, `catboost`, `rf`, `et`, `mlp`, `knn`, `kmeans` parallelized via `compute.Pool`).
+- `src/c_api.zig` — Versioned C-ABI shared library (`libztab.{dylib,so}`, `ABI_VERSION = 1`, `std.heap.c_allocator`, thread-local `ztab_last_error()`).
+- `python/` — `hatchling` + `cffi` `ztab` Python package (`_ffi.py`, `foundation.py`, `classic.py`, `dataframe.py`, `metrics.py`, `tests/test_ztab.py`).
 - `src/prior.zig` — Pure-Zig NanoTabICL SCM synthetic tabular dataset generator.
 - `src/tabicl.zig` — TabICL v2 & NanoTabICLv2 Classifier & Regressor.
 - `src/tabpfn.zig`, `src/tabpfn_v26.zig` — TabPFN v3.5 & v2.6.
@@ -56,7 +64,7 @@ uv run --with torch --with safetensors --with numpy --with scikit-learn --with p
 
 ## Rules & Conventions
 
-- **Zero external Zig dependencies** (`build.zig.zon` has no third-party deps).
+- **Local Zig dependency**: `build.zig.zon` currently points to sibling `../zbiokit-commons` (v0.11.2); all other runtime components have zero external dependencies.
 - **Never commit model weights** (`.ckpt`, `.safetensors`, `.pt`) or `__pycache__/`. Weights live under `~/.cache/ztab/`.
 - **Metal memory safety**: Always call `try eng.sync(diag)` inside a lexical block before `defer buf.deinit()` frees Metal scratch buffers (`commandBufferWithUnretainedReferences`).
 - **Correctness first**: Any kernel or architecture change must pass `zig build test` and preserve `< 1e-4` FP32 `rel_L2` parity vs official PyTorch / LightGBM / XGBoost oracles.

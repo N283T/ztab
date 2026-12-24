@@ -1,6 +1,8 @@
 //! ztab CLI — Pure-Zig Tabular ML & Foundation Model Engine
-//! Classic ML: lgbm, xgb, catboost, rf, et, ridge, logreg, mlp
+//! Classic ML: lgbm, xgb, catboost, rf, et, ridge, logreg, lasso, elasticnet, svm, knn, nb, mlp
+//! Unsupervised: pca, kmeans, dbscan
 //! Foundation Models: tabicl, nanotabicl, tabpfn (v3.5), tabpfn-v2.6, kumo-small, kumo-large, causilo
+//! DataFrame: --df-info / --df-convert (CSV, Parquet, Arrow IPC, .npy, .npz)
 //! Synthetic Prior: --gen-prior (NanoTabICL SCM generator)
 
 const std = @import("std");
@@ -15,7 +17,15 @@ const ModelKind = enum {
     et,
     ridge,
     logreg,
+    lasso,
+    elasticnet,
+    svm,
+    knn,
+    nb,
     mlp,
+    pca,
+    kmeans,
+    dbscan,
     tabicl,
     nanotabicl,
     tabpfn,
@@ -52,8 +62,19 @@ const CliOpts = struct {
     min_data_in_leaf: usize = 20,
     lambda_l2: f64 = 1.0,
     alpha: f64 = 1.0,
+    l1_ratio: f64 = 0.5,
+    k: usize = 5,
+    kernel: ztab.classic_ml.SvmKernel = .rbf,
+    gamma: f64 = 0.0,
+    eps: f64 = 0.5,
+    min_samples: usize = 5,
+    n_components: usize = 2,
+    cv: usize = 0,
     epochs: usize = 100,
     hidden_dim: usize = 128,
+    // DataFrame CLI options
+    df_info: ?[]const u8 = null,
+    df_convert: ?[]const u8 = null,
     // Foundation model options
     temperature: f32 = 0.9,
     ensemble: usize = 1,
@@ -83,14 +104,16 @@ fn usage() void {
         \\  ztab --model <model> --task <classification|regression> [options]
         \\
         \\Models:
-        \\  Classic ML:  lgbm | xgb | catboost | rf | et | ridge | logreg | mlp
-        \\  Foundation:  tabicl | nanotabicl | tabpfn | tabpfn-v2.6 | kumo-small | kumo-large | causilo
+        \\  Classic ML:   lgbm | xgb | catboost | rf | et | ridge | logreg | lasso | elasticnet | svm | knn | nb | mlp
+        \\  Unsupervised: pca | kmeans | dbscan
+        \\  Foundation:   tabicl | nanotabicl | tabpfn | tabpfn-v2.6 | kumo-small | kumo-large | causilo
         \\
         \\Common options:
-        \\  --train <train.csv>       Training CSV/TSV file
-        \\  --test <test.csv>         Test CSV/TSV file
+        \\  --train <file>            Training table (CSV/TSV/Parquet/Arrow/Feather/NPY/NPZ)
+        \\  --test <file>             Test table (CSV/TSV/Parquet/Arrow/Feather/NPY/NPZ)
         \\  --target <col>            Target column name (default: target)
-        \\  --out <preds.csv>         Output predictions CSV path
+        \\  --out <file>              Output predictions CSV path (or converted table with --df-convert)
+        \\  --cv <K>                  Run K-fold CV (StratifiedKFold for clf, KFold for reg) on --train
         \\  --device <auto|metal|cpu> Compute backend (default: auto)
         \\  --threads <N>             CPU worker threads (default: auto)
         \\  --f16 / --bf16 / --q8     FP16, BF16, or fused Group-32 INT8 weights (Metal/CPU)
@@ -112,9 +135,20 @@ fn usage() void {
         \\  --max-depth <N>           XGB/CatBoost/Forest max depth (default: 6)
         \\  --min-data-in-leaf <N>    Min samples per leaf (default: 20)
         \\  --lambda-l2 <f64>         L2 regularization (default: 1.0)
-        \\  --alpha <f64>             Ridge / LogReg L2 penalty (default: 1.0)
+        \\  --alpha <f64>             Ridge / LogReg / Lasso / ElasticNet penalty (default: 1.0)
+        \\  --l1-ratio <f64>          ElasticNet L1 mix (default: 0.5; 1.0 for lasso)
+        \\  --k <N>                   KNN neighbors / KMeans clusters (default: 5)
+        \\  --kernel <linear|rbf>     SVM kernel (default: rbf)
+        \\  --gamma <f64>             SVM RBF gamma (default: 0 = scale)
+        \\  --eps <f64>               DBSCAN neighborhood radius (default: 0.5)
+        \\  --min-samples <N>         DBSCAN min points (default: 5)
+        \\  --n-components <N>        PCA output dimensions (default: 2)
         \\  --epochs <N>              MLP training epochs (default: 100)
         \\  --hidden-dim <N>          MLP hidden width (default: 128)
+        \\
+        \\DataFrame tools:
+        \\  --df-info <path>          Print schema, shape, describe stats, and head preview
+        \\  --df-convert <in> --out <out>  Convert between CSV, Parquet, Arrow/Feather, NPY/NPZ
         \\
         \\NanoTabICL synthetic SCM prior generator:
         \\  --gen-prior <out.csv> --n-rows N --n-features C --task classification|regression [--n-classes K] [--seed S] [--filter]
@@ -155,7 +189,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !?CliOpts {
             return null;
         } else if (std.mem.eql(u8, arg, "--model")) {
             const v = try nextVal(args, &idx);
-            if (std.mem.eql(u8, v, "lgbm")) opts.model = .lgbm else if (std.mem.eql(u8, v, "xgb") or std.mem.eql(u8, v, "xgboost")) opts.model = .xgb else if (std.mem.eql(u8, v, "catboost") or std.mem.eql(u8, v, "cb")) opts.model = .catboost else if (std.mem.eql(u8, v, "rf")) opts.model = .rf else if (std.mem.eql(u8, v, "et") or std.mem.eql(u8, v, "extratrees")) opts.model = .et else if (std.mem.eql(u8, v, "ridge")) opts.model = .ridge else if (std.mem.eql(u8, v, "logreg") or std.mem.eql(u8, v, "lr")) opts.model = .logreg else if (std.mem.eql(u8, v, "mlp")) opts.model = .mlp else if (std.mem.eql(u8, v, "tabicl")) opts.model = .tabicl else if (std.mem.eql(u8, v, "nanotabicl")) opts.model = .nanotabicl else if (std.mem.eql(u8, v, "tabpfn") or std.mem.eql(u8, v, "tabpfn-v3.5")) opts.model = .tabpfn else if (std.mem.eql(u8, v, "tabpfn-v2.6") or std.mem.eql(u8, v, "tabpfn26")) opts.model = .tabpfn_v26 else if (std.mem.eql(u8, v, "kumo-small")) opts.model = .kumo_small else if (std.mem.eql(u8, v, "kumo") or std.mem.eql(u8, v, "kumo-large")) opts.model = .kumo_large else if (std.mem.eql(u8, v, "causilo")) opts.model = .causilo else return error.InvalidModel;
+            if (std.mem.eql(u8, v, "lgbm")) opts.model = .lgbm else if (std.mem.eql(u8, v, "xgb") or std.mem.eql(u8, v, "xgboost")) opts.model = .xgb else if (std.mem.eql(u8, v, "catboost") or std.mem.eql(u8, v, "cb")) opts.model = .catboost else if (std.mem.eql(u8, v, "rf")) opts.model = .rf else if (std.mem.eql(u8, v, "et") or std.mem.eql(u8, v, "extratrees")) opts.model = .et else if (std.mem.eql(u8, v, "ridge")) opts.model = .ridge else if (std.mem.eql(u8, v, "logreg") or std.mem.eql(u8, v, "lr")) opts.model = .logreg else if (std.mem.eql(u8, v, "lasso")) opts.model = .lasso else if (std.mem.eql(u8, v, "elasticnet") or std.mem.eql(u8, v, "enet")) opts.model = .elasticnet else if (std.mem.eql(u8, v, "svm") or std.mem.eql(u8, v, "svc") or std.mem.eql(u8, v, "svr")) opts.model = .svm else if (std.mem.eql(u8, v, "knn")) opts.model = .knn else if (std.mem.eql(u8, v, "nb") or std.mem.eql(u8, v, "gnb")) opts.model = .nb else if (std.mem.eql(u8, v, "mlp")) opts.model = .mlp else if (std.mem.eql(u8, v, "pca")) opts.model = .pca else if (std.mem.eql(u8, v, "kmeans")) opts.model = .kmeans else if (std.mem.eql(u8, v, "dbscan")) opts.model = .dbscan else if (std.mem.eql(u8, v, "tabicl")) opts.model = .tabicl else if (std.mem.eql(u8, v, "nanotabicl")) opts.model = .nanotabicl else if (std.mem.eql(u8, v, "tabpfn") or std.mem.eql(u8, v, "tabpfn-v3.5")) opts.model = .tabpfn else if (std.mem.eql(u8, v, "tabpfn-v2.6") or std.mem.eql(u8, v, "tabpfn26")) opts.model = .tabpfn_v26 else if (std.mem.eql(u8, v, "kumo-small")) opts.model = .kumo_small else if (std.mem.eql(u8, v, "kumo") or std.mem.eql(u8, v, "kumo-large")) opts.model = .kumo_large else if (std.mem.eql(u8, v, "causilo")) opts.model = .causilo else return error.InvalidModel;
         } else if (std.mem.eql(u8, arg, "--task")) {
             const v = try nextVal(args, &idx);
             if (std.mem.eql(u8, v, "classification") or std.mem.eql(u8, v, "clf")) opts.task = .classification else if (std.mem.eql(u8, v, "regression") or std.mem.eql(u8, v, "reg")) opts.task = .regression else return error.InvalidTask;
@@ -220,6 +254,27 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !?CliOpts {
             opts.lambda_l2 = try std.fmt.parseFloat(f64, try nextVal(args, &idx));
         } else if (std.mem.eql(u8, arg, "--alpha")) {
             opts.alpha = try std.fmt.parseFloat(f64, try nextVal(args, &idx));
+        } else if (std.mem.eql(u8, arg, "--l1-ratio")) {
+            opts.l1_ratio = try std.fmt.parseFloat(f64, try nextVal(args, &idx));
+        } else if (std.mem.eql(u8, arg, "--k")) {
+            opts.k = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
+        } else if (std.mem.eql(u8, arg, "--kernel")) {
+            const v = try nextVal(args, &idx);
+            if (std.mem.eql(u8, v, "linear")) opts.kernel = .linear else if (std.mem.eql(u8, v, "rbf")) opts.kernel = .rbf else return error.InvalidKernel;
+        } else if (std.mem.eql(u8, arg, "--gamma")) {
+            opts.gamma = try std.fmt.parseFloat(f64, try nextVal(args, &idx));
+        } else if (std.mem.eql(u8, arg, "--eps")) {
+            opts.eps = try std.fmt.parseFloat(f64, try nextVal(args, &idx));
+        } else if (std.mem.eql(u8, arg, "--min-samples")) {
+            opts.min_samples = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
+        } else if (std.mem.eql(u8, arg, "--n-components")) {
+            opts.n_components = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
+        } else if (std.mem.eql(u8, arg, "--cv")) {
+            opts.cv = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
+        } else if (std.mem.eql(u8, arg, "--df-info")) {
+            opts.df_info = try allocator.dupe(u8, try nextVal(args, &idx));
+        } else if (std.mem.eql(u8, arg, "--df-convert")) {
+            opts.df_convert = try allocator.dupe(u8, try nextVal(args, &idx));
         } else if (std.mem.eql(u8, arg, "--epochs")) {
             opts.epochs = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
         } else if (std.mem.eql(u8, arg, "--hidden-dim")) {
@@ -356,37 +411,64 @@ fn writePredictionsCsv(allocator: std.mem.Allocator, path: []const u8, preds: []
     try file.writePositionalAll(io, buf.items, 0);
 }
 
-fn printMetrics(y_true: []const f32, preds: []const f32, n_rows: usize, out_dim: usize, is_clf: bool) void {
-    if (!is_clf) {
-        var mse: f64 = 0.0;
-        var mae: f64 = 0.0;
-        var y_sum: f64 = 0.0;
-        for (0..n_rows) |r| y_sum += @floatCast(y_true[r]);
-        const y_mean = y_sum / @as(f64, @floatFromInt(n_rows));
-        var ss_tot: f64 = 0.0;
-        for (0..n_rows) |r| {
-            const yt: f64 = @floatCast(y_true[r]);
-            const yp: f64 = @floatCast(preds[r]);
-            const d = yp - yt;
-            mse += d * d;
-            mae += @abs(d);
-            const dt = yt - y_mean;
-            ss_tot += dt * dt;
-        }
-        const rmse = @sqrt(mse / @as(f64, @floatFromInt(n_rows)));
-        const r2 = if (ss_tot > 0) 1.0 - mse / ss_tot else 0.0;
-        std.debug.print("Metrics (n={d}): RMSE={d:.5}  MAE={d:.5}  R2={d:.5}\n", .{ n_rows, rmse, mae / @as(f64, @floatFromInt(n_rows)), r2 });
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn loadTableAuto(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    cat_map: ?*ztab.csv.CategoryMap,
+    target_col: ?[]const u8,
+    is_clf: bool,
+    allow_new: bool,
+) !struct { table: ztab.csv.Table, owned_map: ?ztab.csv.CategoryMap } {
+    if (endsWithIgnoreCase(path, ".parquet") or endsWithIgnoreCase(path, ".pq") or
+        endsWithIgnoreCase(path, ".arrow") or endsWithIgnoreCase(path, ".feather") or
+        endsWithIgnoreCase(path, ".ipc") or endsWithIgnoreCase(path, ".npy") or
+        endsWithIgnoreCase(path, ".npz"))
+    {
+        var frame = try ztab.df.DataFrame.readAuto(allocator, path);
+        defer frame.deinit();
+        const res = try frame.toTable(target_col, cat_map, is_clf, allow_new);
+        return .{ .table = res.table, .owned_map = res.owned_map };
+    }
+    const res = try ztab.csv.loadCsv(allocator, path, cat_map, .{
+        .target_col = target_col orelse "target",
+        .is_classification = is_clf,
+        .allow_new_categories = allow_new,
+    });
+    return .{ .table = res.table, .owned_map = res.owned_map };
+}
+
+fn writeDfAuto(frame: *const ztab.df.DataFrame, path: []const u8) !void {
+    if (endsWithIgnoreCase(path, ".parquet") or endsWithIgnoreCase(path, ".pq")) {
+        try frame.writeParquet(path, .snappy);
+    } else if (endsWithIgnoreCase(path, ".npy")) {
+        try frame.writeNpyF32(path);
     } else {
-        var correct: usize = 0;
-        var logloss: f64 = 0.0;
-        for (0..n_rows) |r| {
-            const yt: usize = @intFromFloat(@round(y_true[r]));
-            if (out_dim == 1) {
-                const p: f64 = std.math.clamp(@as(f64, @floatCast(preds[r])), 1e-7, 1.0 - 1e-7);
-                const pred_c: usize = if (p >= 0.5) 1 else 0;
-                if (pred_c == yt) correct += 1;
-                logloss -= if (yt == 1) @log(p) else @log(1.0 - p);
-            } else {
+        try frame.writeCsv(path);
+    }
+}
+
+fn printMetrics(allocator: std.mem.Allocator, y_true: []const f32, preds: []const f32, n_rows: usize, out_dim: usize, is_clf: bool) void {
+    if (!is_clf) {
+        const r = ztab.metrics.rmse(y_true[0..n_rows], preds[0..n_rows]);
+        const m = ztab.metrics.mae(y_true[0..n_rows], preds[0..n_rows]);
+        const r2 = ztab.metrics.r2Score(y_true[0..n_rows], preds[0..n_rows]);
+        std.debug.print("Metrics (n={d}): RMSE={d:.5}  MAE={d:.5}  R2={d:.5}\n", .{ n_rows, r, m, r2 });
+    } else {
+        const n_classes: usize = if (out_dim <= 1) 2 else out_dim;
+        const pred_cls = allocator.alloc(f32, n_rows) catch return;
+        defer allocator.free(pred_cls);
+        var bin_scores: ?[]f32 = null;
+        defer if (bin_scores) |bs| allocator.free(bs);
+        if (out_dim <= 1) {
+            for (0..n_rows) |r| pred_cls[r] = if (preds[r] >= 0.5) 1.0 else 0.0;
+        } else {
+            if (n_classes == 2) bin_scores = allocator.alloc(f32, n_rows) catch null;
+            for (0..n_rows) |r| {
                 var best_c: usize = 0;
                 var best_p: f32 = -1.0;
                 for (0..out_dim) |c| {
@@ -395,13 +477,207 @@ fn printMetrics(y_true: []const f32, preds: []const f32, n_rows: usize, out_dim:
                         best_c = c;
                     }
                 }
-                if (best_c == yt) correct += 1;
-                const pt: f64 = std.math.clamp(@as(f64, @floatCast(preds[r * out_dim + @min(yt, out_dim - 1)])), 1e-7, 1.0);
-                logloss -= @log(pt);
+                pred_cls[r] = @floatFromInt(best_c);
+                if (bin_scores) |bs| bs[r] = preds[r * out_dim + 1];
             }
         }
-        const acc = @as(f64, @floatFromInt(correct)) / @as(f64, @floatFromInt(n_rows));
-        std.debug.print("Metrics (n={d}): Accuracy={d:.4} ({d}/{d})  LogLoss={d:.5}\n", .{ n_rows, acc, correct, n_rows, logloss / @as(f64, @floatFromInt(n_rows)) });
+        const acc = ztab.metrics.accuracy(y_true[0..n_rows], pred_cls);
+        const f1 = ztab.metrics.f1Score(y_true[0..n_rows], pred_cls, n_classes);
+        const ll = ztab.metrics.logLoss(y_true[0..n_rows], preds[0 .. n_rows * out_dim], n_classes);
+        if (n_classes == 2) {
+            const scores: []const f32 = if (bin_scores) |bs| bs else preds[0..n_rows];
+            const auc = ztab.metrics.rocAuc(allocator, y_true[0..n_rows], scores) catch std.math.nan(f64);
+            const pr = ztab.metrics.prAuc(allocator, y_true[0..n_rows], scores) catch std.math.nan(f64);
+            std.debug.print("Metrics (n={d}): Accuracy={d:.4}  F1={d:.4}  ROC-AUC={d:.5}  PR-AUC={d:.5}  LogLoss={d:.5}\n", .{ n_rows, acc, f1, auc, pr, ll });
+        } else {
+            std.debug.print("Metrics (n={d}): Accuracy={d:.4}  MacroF1={d:.4}  LogLoss={d:.5}\n", .{ n_rows, acc, f1, ll });
+        }
+    }
+}
+
+fn gatherRows(allocator: std.mem.Allocator, x: []const f32, y: []const f32, idx: []const usize, n_feat: usize) !struct { x: []f32, y: []f32 } {
+    const xo = try allocator.alloc(f32, idx.len * n_feat);
+    const yo = try allocator.alloc(f32, idx.len);
+    for (idx, 0..) |r, i| {
+        @memcpy(xo[i * n_feat .. (i + 1) * n_feat], x[r * n_feat .. (r + 1) * n_feat]);
+        yo[i] = y[r];
+    }
+    return .{ .x = xo, .y = yo };
+}
+
+fn fitPredictClassic(
+    allocator: std.mem.Allocator,
+    opts: CliOpts,
+    pool: ?*ztab.compute.Pool,
+    x_tr: []const f32,
+    y_tr: []const f32,
+    n_tr: usize,
+    x_te: []const f32,
+    n_te: usize,
+    nf: usize,
+    nc: usize,
+    is_clf: bool,
+) !struct { preds: []f32, out_dim: usize } {
+    const y_tr64 = try f32ToF64(allocator, y_tr[0..n_tr]);
+    defer allocator.free(y_tr64);
+    switch (opts.model) {
+        .lgbm => {
+            const obj: ztab.lgbm.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
+            var booster = try ztab.lgbm.train(allocator, pool.?, x_tr, y_tr, n_tr, nf, .{
+                .objective = obj,
+                .num_class = if (obj == .multiclass) nc else 1,
+                .num_iterations = opts.n_estimators,
+                .learning_rate = opts.learning_rate,
+                .num_leaves = opts.num_leaves,
+                .min_data_in_leaf = opts.min_data_in_leaf,
+                .lambda_l2 = opts.lambda_l2,
+                .seed = opts.seed,
+            });
+            defer booster.deinit();
+            const out_dim = booster.num_tree_per_iteration;
+            const out = try allocator.alloc(f32, n_te * out_dim);
+            booster.predict(pool.?, x_te, n_te, nf, out, false);
+            return .{ .preds = out, .out_dim = out_dim };
+        },
+        .xgb => {
+            const obj: ztab.xgboost.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
+            var m = try ztab.xgboost.train(allocator, x_tr, y_tr64, n_tr, nf, .{
+                .objective = obj,
+                .num_class = if (obj == .multiclass) nc else 1,
+                .n_estimators = opts.n_estimators,
+                .learning_rate = opts.learning_rate,
+                .max_depth = opts.max_depth,
+                .reg_lambda = opts.lambda_l2,
+                .seed = opts.seed,
+            }, pool.?);
+            defer m.deinit();
+            const out_dim = m.numOutputs();
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            m.predictPool(pool.?, x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        .catboost => {
+            const obj: ztab.catboost.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
+            var m = try ztab.catboost.train(allocator, x_tr, y_tr64, n_tr, nf, .{
+                .objective = obj,
+                .num_class = if (obj == .multiclass) nc else 1,
+                .n_estimators = opts.n_estimators,
+                .learning_rate = opts.learning_rate,
+                .depth = opts.max_depth,
+                .l2_leaf_reg = opts.lambda_l2,
+                .seed = opts.seed,
+            }, pool.?);
+            defer m.deinit();
+            const out_dim = m.numOutputs();
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            m.predict(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        .rf, .et => {
+            var fm = try ztab.forest.train(allocator, x_tr, y_tr64, n_tr, nf, .{
+                .mode = if (opts.model == .rf) .rf else .et,
+                .task = if (is_clf) .classification else .regression,
+                .n_trees = opts.n_trees,
+                .max_depth = if (opts.max_depth == 6) 16 else opts.max_depth,
+                .num_class = nc,
+                .bootstrap = (opts.model == .rf),
+                .seed = opts.seed,
+            }, pool.?);
+            defer fm.deinit();
+            const out_dim = fm.out_dim;
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            fm.predictPool(pool.?, x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        .ridge => {
+            var rm = try ztab.linear.trainRidge(allocator, x_tr, y_tr64, n_tr, nf, opts.alpha);
+            defer rm.deinit();
+            const p64 = try allocator.alloc(f64, n_te);
+            defer allocator.free(p64);
+            rm.predict(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = 1 };
+        },
+        .logreg => {
+            var lm = try ztab.linear.trainLogreg(allocator, x_tr, y_tr64, n_tr, nf, nc, opts.alpha, 500);
+            defer lm.deinit();
+            const out_dim = lm.out_dim;
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            lm.predict(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        .lasso, .elasticnet => {
+            var em = try ztab.classic_ml.trainElasticNet(allocator, x_tr, y_tr64, n_tr, nf, .{
+                .alpha = opts.alpha,
+                .l1_ratio = if (opts.model == .lasso) 1.0 else opts.l1_ratio,
+            });
+            defer em.deinit();
+            const p64 = try allocator.alloc(f64, n_te);
+            defer allocator.free(p64);
+            em.predict(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = 1 };
+        },
+        .nb => {
+            var m = try ztab.classic_ml.trainGaussianNB(allocator, x_tr, y_tr, n_tr, nf, nc, 1e-9);
+            defer m.deinit();
+            const p64 = try allocator.alloc(f64, n_te * nc);
+            defer allocator.free(p64);
+            m.predictProba(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = nc };
+        },
+        .knn => {
+            var m = try ztab.classic_ml.KnnModel.fit(allocator, x_tr, y_tr, n_tr, nf, if (is_clf) nc else 0, opts.k, .euclidean, .uniform);
+            defer m.deinit();
+            const out_dim: usize = if (is_clf) nc else 1;
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            m.predict(x_te, n_te, p64, pool);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        .svm => {
+            const sp: ztab.classic_ml.SvmParams = .{
+                .C = if (opts.alpha == 1.0) 1.0 else opts.alpha,
+                .gamma = opts.gamma,
+                .kernel = opts.kernel,
+                .seed = opts.seed,
+            };
+            if (is_clf) {
+                var m = try ztab.classic_ml.trainSvc(allocator, x_tr, y_tr, n_tr, nf, nc, sp);
+                defer m.deinit();
+                const p64 = try allocator.alloc(f64, n_te * nc);
+                defer allocator.free(p64);
+                m.predictProba(x_te, n_te, p64);
+                return .{ .preds = try f64ToF32(allocator, p64), .out_dim = nc };
+            } else {
+                var m = try ztab.classic_ml.trainSvr(allocator, x_tr, y_tr64, n_tr, nf, sp);
+                defer m.deinit();
+                const p64 = try allocator.alloc(f64, n_te);
+                defer allocator.free(p64);
+                m.predict(x_te, n_te, p64);
+                return .{ .preds = try f64ToF32(allocator, p64), .out_dim = 1 };
+            }
+        },
+        .mlp => {
+            const obj: ztab.mlp.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
+            var mm = try ztab.mlp.train(allocator, x_tr, y_tr64, n_tr, nf, .{
+                .objective = obj,
+                .num_class = nc,
+                .hidden_dim = opts.hidden_dim,
+                .epochs = opts.epochs,
+                .lr = if (opts.learning_rate == 0.1) 3e-3 else opts.learning_rate,
+                .seed = opts.seed,
+            }, pool.?);
+            defer mm.deinit();
+            const out_dim = mm.out_dim;
+            const p64 = try allocator.alloc(f64, n_te * out_dim);
+            defer allocator.free(p64);
+            mm.predict(x_te, n_te, p64);
+            return .{ .preds = try f64ToF32(allocator, p64), .out_dim = out_dim };
+        },
+        else => return error.UnsupportedModelForClassic,
     }
 }
 
@@ -437,6 +713,32 @@ pub fn main(init: std.process.Init) !void {
         defer eng.deinit();
         if (opts.no_mpp) eng.has_mpp = false;
         try eng.benchKernels(&diag);
+        return;
+    }
+    if (opts.df_info) |path| {
+        var frame = try ztab.df.DataFrame.readAuto(allocator, path);
+        defer frame.deinit();
+        std.debug.print("DataFrame: {s}  shape=({d}, {d})\n", .{ path, frame.n_rows, frame.columns.items.len });
+        for (frame.columns.items, 0..) |c, i| {
+            std.debug.print("  [{d}] {s}: {s}\n", .{ i, c.name, @tagName(c.dtype()) });
+        }
+        const head_s = try frame.formatTable(allocator, 10);
+        defer allocator.free(head_s);
+        std.debug.print("\n{s}\n", .{head_s});
+        var desc = try frame.describe();
+        defer desc.deinit();
+        const desc_s = try desc.formatTable(allocator, 20);
+        defer allocator.free(desc_s);
+        std.debug.print("\nDescribe:\n{s}\n", .{desc_s});
+        return;
+    }
+    if (opts.df_convert) |in_path| {
+        const out_path = opts.out_csv orelse return error.MissingOutPath;
+        const t0 = nowMs();
+        var frame = try ztab.df.DataFrame.readAuto(allocator, in_path);
+        defer frame.deinit();
+        try writeDfAuto(&frame, out_path);
+        std.debug.print("ztab df converted {s} ({d}x{d}) -> {s} in {d}ms\n", .{ in_path, frame.n_rows, frame.columns.items.len, out_path, nowMs() - t0 });
         return;
     }
     if (opts.gen_prior) |out_path| {
@@ -585,11 +887,139 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ========================================================================
-    // 2. Standard CSV Tabular Pipeline
+    // 2. Standard Tabular Pipeline (CSV/TSV/Parquet/Arrow/Feather/NPY/NPZ)
     // ========================================================================
     const is_clf = (opts.task == .classification);
     const tr_path = opts.train_csv;
     const te_path = opts.test_csv;
+
+    // Unsupervised models
+    switch (opts.model) {
+        .pca, .kmeans, .dbscan => {
+            const tp = tr_path orelse return error.MissingTrainCsv;
+            var loaded = try loadTableAuto(allocator, tp, null, null, false, true);
+            defer loaded.table.deinit();
+            defer if (loaded.owned_map) |*m| m.deinit();
+            const n_rows = loaded.table.n_rows;
+            const nf = loaded.table.n_features;
+            const t0 = nowMs();
+            if (opts.model == .pca) {
+                const k = @min(opts.n_components, @min(n_rows, nf));
+                var pm = try ztab.unsupervised.fitPca(allocator, loaded.table.x, n_rows, nf, k);
+                defer pm.deinit();
+                const trans = try allocator.alloc(f64, n_rows * k);
+                defer allocator.free(trans);
+                pm.transform(loaded.table.x, n_rows, trans);
+                std.debug.print("ztab pca ({d}x{d} -> {d}) in {d}ms  EVR=[", .{ n_rows, nf, k, nowMs() - t0 });
+                for (pm.explained_variance_ratio, 0..) |r, i| {
+                    if (i > 0) std.debug.print(", ", .{});
+                    std.debug.print("{d:.4}", .{r});
+                }
+                std.debug.print("]\n", .{});
+                if (opts.out_csv) |op| {
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    for (0..k) |c| {
+                        if (c > 0) try buf.append(allocator, ',');
+                        try buf.print(allocator, "pc_{d}", .{c});
+                    }
+                    try buf.append(allocator, '\n');
+                    for (0..n_rows) |r| {
+                        for (0..k) |c| {
+                            if (c > 0) try buf.append(allocator, ',');
+                            try buf.print(allocator, "{d:.6}", .{trans[r * k + c]});
+                        }
+                        try buf.append(allocator, '\n');
+                    }
+                    var threaded: std.Io.Threaded = .init_single_threaded;
+                    const io = threaded.io();
+                    const file = try std.Io.Dir.cwd().createFile(io, op, .{});
+                    defer file.close(io);
+                    try file.writePositionalAll(io, buf.items, 0);
+                }
+            } else {
+                const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+                defer pool.destroy();
+                var labels: []i32 = undefined;
+                if (opts.model == .kmeans) {
+                    var km = try ztab.unsupervised.fitKMeans(allocator, loaded.table.x, n_rows, nf, opts.k, 10, 300, opts.seed, pool);
+                    defer km.deinit();
+                    labels = try allocator.dupe(i32, km.labels);
+                    std.debug.print("ztab kmeans k={d} ({d}x{d}) inertia={d:.4} in {d}ms\n", .{ km.k, n_rows, nf, km.inertia, nowMs() - t0 });
+                } else {
+                    labels = try ztab.unsupervised.fitDbscan(allocator, loaded.table.x, n_rows, nf, opts.eps, opts.min_samples, pool);
+                    var max_lbl: i32 = -1;
+                    var noise: usize = 0;
+                    for (labels) |l| {
+                        if (l < 0) noise += 1 else if (l > max_lbl) max_lbl = l;
+                    }
+                    std.debug.print("ztab dbscan eps={d:.3} min_samples={d} ({d}x{d}) clusters={d} noise={d} in {d}ms\n", .{ opts.eps, opts.min_samples, n_rows, nf, if (max_lbl >= 0) max_lbl + 1 else 0, noise, nowMs() - t0 });
+                }
+                defer allocator.free(labels);
+                if (opts.out_csv) |op| {
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    try buf.appendSlice(allocator, "cluster\n");
+                    for (labels) |l| try buf.print(allocator, "{d}\n", .{l});
+                    var threaded: std.Io.Threaded = .init_single_threaded;
+                    const io = threaded.io();
+                    const file = try std.Io.Dir.cwd().createFile(io, op, .{});
+                    defer file.close(io);
+                    try file.writePositionalAll(io, buf.items, 0);
+                }
+            }
+            return;
+        },
+        else => {},
+    }
+
+    // K-fold CV mode for classic ML
+    if (opts.cv >= 2) {
+        switch (opts.model) {
+            .lgbm, .xgb, .catboost, .rf, .et, .ridge, .logreg, .lasso, .elasticnet, .nb, .knn, .svm, .mlp => {
+                const tp = tr_path orelse return error.MissingTrainCsv;
+                var loaded = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
+                defer loaded.table.deinit();
+                defer if (loaded.owned_map) |*m| m.deinit();
+                const y = loaded.table.y orelse return error.TargetColumnNotFound;
+                const n = loaded.table.n_rows;
+                const nf = loaded.table.n_features;
+                const nc = if (is_clf) loaded.table.n_classes else 1;
+                const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+                defer pool.destroy();
+                const splits = if (is_clf)
+                    try ztab.metrics.stratifiedKFold(allocator, y, nc, opts.cv, opts.seed)
+                else
+                    try ztab.metrics.kFold(allocator, n, opts.cv, opts.seed);
+                defer ztab.metrics.freeSplits(allocator, splits);
+                var oof: ?[]f32 = null;
+                var out_dim: usize = 0;
+                const t0 = nowMs();
+                for (splits) |sp| {
+                    const tr = try gatherRows(allocator, loaded.table.x, y, sp.train_idx, nf);
+                    defer allocator.free(tr.x);
+                    defer allocator.free(tr.y);
+                    const te = try gatherRows(allocator, loaded.table.x, y, sp.val_idx, nf);
+                    defer allocator.free(te.x);
+                    defer allocator.free(te.y);
+                    const res = try fitPredictClassic(allocator, opts, pool, tr.x, tr.y, sp.train_idx.len, te.x, sp.val_idx.len, nf, nc, is_clf);
+                    defer allocator.free(res.preds);
+                    if (oof == null) {
+                        out_dim = res.out_dim;
+                        oof = try allocator.alloc(f32, n * out_dim);
+                    }
+                    for (sp.val_idx, 0..) |orig_r, i| {
+                        @memcpy(oof.?[orig_r * out_dim .. (orig_r + 1) * out_dim], res.preds[i * out_dim .. (i + 1) * out_dim]);
+                    }
+                }
+                defer if (oof) |o| allocator.free(o);
+                std.debug.print("ztab {s} {d}-fold CV on {d}x{d} in {d}ms\n", .{ @tagName(opts.model), opts.cv, n, nf, nowMs() - t0 });
+                printMetrics(allocator, y, oof.?, n, out_dim, is_clf);
+                return;
+            },
+            else => return error.CvNotSupportedForModel,
+        }
+    }
 
     // Classic ML dispatch
     switch (opts.model) {
@@ -604,7 +1034,7 @@ pub fn main(init: std.process.Init) !void {
                 booster = try ztab.lgbm.Booster.loadTxt(allocator, mpath);
             } else {
                 const tp = tr_path orelse return error.MissingTrainCsv;
-                var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
+                var loaded_tr = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
                 owned_map = loaded_tr.owned_map;
                 defer loaded_tr.table.deinit();
                 const auto_threads: usize = if (loaded_tr.table.n_rows * loaded_tr.table.n_features < 20_000) 1 else 8;
@@ -627,14 +1057,14 @@ pub fn main(init: std.process.Init) !void {
             }
             defer booster.deinit();
             if (te_path) |tep| {
-                var loaded_te = try ztab.csv.loadCsv(allocator, tep, if (owned_map) |*m| m else null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = false });
+                var loaded_te = try loadTableAuto(allocator, tep, if (owned_map) |*m| m else null, opts.target_col, is_clf, false);
                 defer loaded_te.table.deinit();
                 const out_dim = booster.num_tree_per_iteration;
                 const preds = try allocator.alloc(f32, loaded_te.table.n_rows * out_dim);
                 const t0 = nowMs();
                 booster.predict(pool.?, loaded_te.table.x, loaded_te.table.n_rows, loaded_te.table.n_features, preds, false);
                 std.debug.print("ztab lgbm predicted {d} rows in {d}ms\n", .{ loaded_te.table.n_rows, nowMs() - t0 });
-                if (loaded_te.table.y) |yt| printMetrics(yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
+                if (loaded_te.table.y) |yt| printMetrics(allocator, yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
                 if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, preds, loaded_te.table.n_rows, out_dim, is_clf);
             }
             return;
@@ -649,7 +1079,7 @@ pub fn main(init: std.process.Init) !void {
                 model = try ztab.xgboost.Model.loadJson(allocator, mp);
             } else {
                 const tp = tr_path orelse return error.MissingTrainCsv;
-                var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
+                var loaded_tr = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
                 owned_map = loaded_tr.owned_map;
                 defer loaded_tr.table.deinit();
                 const y_tr = try f32ToF64(allocator, loaded_tr.table.y orelse return error.TargetColumnNotFound);
@@ -669,7 +1099,7 @@ pub fn main(init: std.process.Init) !void {
             }
             defer model.deinit();
             if (te_path) |tep| {
-                var loaded_te = try ztab.csv.loadCsv(allocator, tep, if (owned_map) |*m| m else null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = false });
+                var loaded_te = try loadTableAuto(allocator, tep, if (owned_map) |*m| m else null, opts.target_col, is_clf, false);
                 defer loaded_te.table.deinit();
                 const out_dim = model.numOutputs();
                 const p64 = try allocator.alloc(f64, loaded_te.table.n_rows * out_dim);
@@ -677,7 +1107,7 @@ pub fn main(init: std.process.Init) !void {
                 model.predictPool(pool, loaded_te.table.x, loaded_te.table.n_rows, p64);
                 const preds = try f64ToF32(allocator, p64);
                 std.debug.print("ztab xgb predicted {d} rows in {d}ms\n", .{ loaded_te.table.n_rows, nowMs() - t0 });
-                if (loaded_te.table.y) |yt| printMetrics(yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
+                if (loaded_te.table.y) |yt| printMetrics(allocator, yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
                 if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, preds, loaded_te.table.n_rows, out_dim, is_clf);
             }
             return;
@@ -692,7 +1122,7 @@ pub fn main(init: std.process.Init) !void {
                 model = try ztab.catboost.Model.loadJson(allocator, mp);
             } else {
                 const tp = tr_path orelse return error.MissingTrainCsv;
-                var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
+                var loaded_tr = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
                 owned_map = loaded_tr.owned_map;
                 defer loaded_tr.table.deinit();
                 const y_tr = try f32ToF64(allocator, loaded_tr.table.y orelse return error.TargetColumnNotFound);
@@ -712,7 +1142,7 @@ pub fn main(init: std.process.Init) !void {
             }
             defer model.deinit();
             if (te_path) |tep| {
-                var loaded_te = try ztab.csv.loadCsv(allocator, tep, if (owned_map) |*m| m else null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = false });
+                var loaded_te = try loadTableAuto(allocator, tep, if (owned_map) |*m| m else null, opts.target_col, is_clf, false);
                 defer loaded_te.table.deinit();
                 const out_dim = model.numOutputs();
                 const p64 = try allocator.alloc(f64, loaded_te.table.n_rows * out_dim);
@@ -720,84 +1150,33 @@ pub fn main(init: std.process.Init) !void {
                 model.predict(loaded_te.table.x, loaded_te.table.n_rows, p64);
                 const preds = try f64ToF32(allocator, p64);
                 std.debug.print("ztab catboost predicted {d} rows in {d}ms\n", .{ loaded_te.table.n_rows, nowMs() - t0 });
-                if (loaded_te.table.y) |yt| printMetrics(yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
+                if (loaded_te.table.y) |yt| printMetrics(allocator, yt, preds, loaded_te.table.n_rows, out_dim, is_clf);
                 if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, preds, loaded_te.table.n_rows, out_dim, is_clf);
             }
             return;
         },
-        .rf, .et, .ridge, .logreg, .mlp => {
+        .rf, .et, .ridge, .logreg, .lasso, .elasticnet, .nb, .knn, .svm, .mlp => {
             const tp = tr_path orelse return error.MissingTrainCsv;
             const tep = te_path orelse return error.MissingTestCsv;
-            var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
+            var loaded_tr = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
             defer loaded_tr.table.deinit();
             defer if (loaded_tr.owned_map) |*m| m.deinit();
-            var loaded_te = try ztab.csv.loadCsv(allocator, tep, if (loaded_tr.owned_map) |*m| m else null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = false });
+            var loaded_te = try loadTableAuto(allocator, tep, if (loaded_tr.owned_map) |*m| m else null, opts.target_col, is_clf, false);
             defer loaded_te.table.deinit();
 
-            const y_tr = try f32ToF64(allocator, loaded_tr.table.y orelse return error.TargetColumnNotFound);
+            const y_tr = loaded_tr.table.y orelse return error.TargetColumnNotFound;
             const n_tr = loaded_tr.table.n_rows;
             const n_te = loaded_te.table.n_rows;
             const nf = loaded_tr.table.n_features;
             const nc = if (is_clf) loaded_tr.table.n_classes else 1;
+            const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
+            defer pool.destroy();
             const t0 = nowMs();
-            var out_dim: usize = if (is_clf) nc else 1;
-            var p64: []f64 = undefined;
-
-            switch (opts.model) {
-                .rf, .et => {
-                    const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
-                    defer pool.destroy();
-                    var fm = try ztab.forest.train(allocator, loaded_tr.table.x, y_tr, n_tr, nf, .{
-                        .mode = if (opts.model == .rf) .rf else .et,
-                        .task = if (is_clf) .classification else .regression,
-                        .n_trees = opts.n_trees,
-                        .max_depth = if (opts.max_depth == 6) 16 else opts.max_depth,
-                        .num_class = nc,
-                        .bootstrap = (opts.model == .rf),
-                        .seed = opts.seed,
-                    }, pool);
-                    defer fm.deinit();
-                    out_dim = fm.out_dim;
-                    p64 = try allocator.alloc(f64, n_te * out_dim);
-                    fm.predictPool(pool, loaded_te.table.x, n_te, p64);
-                },
-                .ridge => {
-                    var rm = try ztab.linear.trainRidge(allocator, loaded_tr.table.x, y_tr, n_tr, nf, opts.alpha);
-                    defer rm.deinit();
-                    out_dim = 1;
-                    p64 = try allocator.alloc(f64, n_te);
-                    rm.predict(loaded_te.table.x, n_te, p64);
-                },
-                .logreg => {
-                    var lm = try ztab.linear.trainLogreg(allocator, loaded_tr.table.x, y_tr, n_tr, nf, nc, opts.alpha, 500);
-                    defer lm.deinit();
-                    out_dim = lm.out_dim;
-                    p64 = try allocator.alloc(f64, n_te * out_dim);
-                    lm.predict(loaded_te.table.x, n_te, p64);
-                },
-                .mlp => {
-                    const pool = try ztab.compute.Pool.create(if (opts.threads > 0) opts.threads else 8);
-                    defer pool.destroy();
-                    const obj: ztab.mlp.Objective = if (!is_clf) .regression else if (nc <= 2) .binary else .multiclass;
-                    var mm = try ztab.mlp.train(allocator, loaded_tr.table.x, y_tr, n_tr, nf, .{
-                        .objective = obj,
-                        .num_class = nc,
-                        .hidden_dim = opts.hidden_dim,
-                        .epochs = opts.epochs,
-                        .lr = if (opts.learning_rate == 0.1) 3e-3 else opts.learning_rate,
-                        .seed = opts.seed,
-                    }, pool);
-                    defer mm.deinit();
-                    out_dim = mm.out_dim;
-                    p64 = try allocator.alloc(f64, n_te * out_dim);
-                    mm.predict(loaded_te.table.x, n_te, p64);
-                },
-                else => unreachable,
-            }
-            const preds = try f64ToF32(allocator, p64);
+            const res = try fitPredictClassic(allocator, opts, pool, loaded_tr.table.x, y_tr, n_tr, loaded_te.table.x, n_te, nf, nc, is_clf);
+            defer allocator.free(res.preds);
             std.debug.print("ztab {s} fit+predict ({d} train, {d} test, {d} feat) in {d}ms\n", .{ @tagName(opts.model), n_tr, n_te, nf, nowMs() - t0 });
-            if (loaded_te.table.y) |yt| printMetrics(yt, preds, n_te, out_dim, is_clf);
-            if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, preds, n_te, out_dim, is_clf);
+            if (loaded_te.table.y) |yt| printMetrics(allocator, yt, res.preds, n_te, res.out_dim, is_clf);
+            if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, res.preds, n_te, res.out_dim, is_clf);
             return;
         },
         else => {},
@@ -806,12 +1185,12 @@ pub fn main(init: std.process.Init) !void {
     // Foundation models with 1x load + optional feature-permutation ensemble
     const tp = tr_path orelse return error.MissingTrainCsv;
     const tep = te_path orelse return error.MissingTestCsv;
-    var loaded_tr = try ztab.csv.loadCsv(allocator, tp, null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = true });
+    var loaded_tr = try loadTableAuto(allocator, tp, null, opts.target_col, is_clf, true);
     defer loaded_tr.table.deinit();
     defer if (loaded_tr.owned_map) |*m| m.deinit();
     const y_tr = loaded_tr.table.y orelse return error.TargetColumnNotFound;
 
-    var loaded_te = try ztab.csv.loadCsv(allocator, tep, if (loaded_tr.owned_map) |*m| m else null, .{ .target_col = opts.target_col, .is_classification = is_clf, .allow_new_categories = false });
+    var loaded_te = try loadTableAuto(allocator, tep, if (loaded_tr.owned_map) |*m| m else null, opts.target_col, is_clf, false);
     defer loaded_te.table.deinit();
 
     const n_tr = loaded_tr.table.n_rows;
@@ -930,6 +1309,6 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("ztab {s} [{s} {s}] load={d}ms infer={d}ms gpu={d:.2}ms (ens={d}, {d} train, {d} test, {d} feat)\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.ensemble, n_tr, n_te, n_feat });
     if (opts.profile) eng.printProfile();
 
-    if (loaded_te.table.y) |yt| printMetrics(yt, ens_acc, n_te, out_dim, is_clf);
+    if (loaded_te.table.y) |yt| printMetrics(allocator, yt, ens_acc, n_te, out_dim, is_clf);
     if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, ens_acc, n_te, out_dim, is_clf);
 }

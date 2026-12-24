@@ -12,3 +12,9 @@ __pycache__/
 /tmp/
 formal/.lake/
 formal/lake-manifest.json
+python/ztab/libztab.*
+python/ztab/ztab
+python/dist/
+python/*.egg-info/
+**/__pycache__/
+.pytest_cache/

@@ -1,12 +1,19 @@
 # ztab
 
-Standalone multi-model tabular machine learning & foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with **zero Python, PyTorch, LightGBM, XGBoost, libomp, or Xcode CLI runtime dependencies**.
+Standalone multi-model tabular DataFrame, classic machine learning, and foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with a versioned C-ABI shared library (`libztab.{dylib,so}`) and a `scikit-learn`-compatible Python package (`python/ztab/`).
 
-Everything compiles into a single **`~1.1 MB`** native binary (`zig-out/bin/ztab`) with **zero external Zig dependencies**.
+Compiles into a **`2.4 MB`** native CLI binary (`zig-out/bin/ztab`) and **`2.1 MB`** shared library (`zig-out/lib/libztab.{dylib,so}`) with **zero Python, PyTorch, LightGBM, XGBoost, libomp, or Xcode CLI runtime dependencies** (local path dependency: sibling `../zbiokit-commons` for Parquet/Arrow IPC/NPY/NPZ I/O).
+
+## v0.2 Stack Overview
+
+1. **Pure-Zig Columnar DataFrame (`src/df.zig`)** — CSV/TSV, Apache Parquet (Snappy read/write via `zbiokit-commons`), Arrow IPC/Feather v2, `.npy`/`.npz`, plus `select`, `drop`, `rename`, `slice`, `head`, `tail`, `filter`, `sortBy`, `groupByAgg`, `join` (inner/left), `describe`, `formatTable`, and zero-overhead `toTable` conversion for ML/FM training. CLI tools: `--df-info`, `--df-convert`, and automatic format dispatch on `--train`/`--test`.
+2. **`zlearn` Classic ML, Unsupervised, Preprocessing & Metrics** — Expands the original GBDT/Forest/Linear/MLP suite with Lasso/ElasticNet (`--model lasso|elasticnet`), GaussianNB (`--model nb`), SIMD parallel KNN (`--model knn`), Platt-SMO SVC/SVR (`--model svm`), PCA/TruncatedSVD (`--model pca`), parallel k-means++ (`--model kmeans`), DBSCAN (`--model dbscan`), `StandardScaler`/`MinMaxScaler`/`RobustScaler`/`SimpleImputer`/`QuantileTransformer`/`OneHotEncoder`/`TargetEncoder`/`PolynomialFeatures`, exact `f64` ROC-AUC/PR-AUC/F1/LogLoss/R²/RMSE/MAE, and `--cv <K>` (`StratifiedKFold` for classification, `KFold` for regression).
+3. **Versioned C-ABI Shared Library (`src/c_api.zig`, `ABI_VERSION = 1`)** — Exports persistent warm Metal GPU foundation model handles (`ztab_fm_{load,predict,destroy}`), all 14 classic ML estimators, unsupervised models, scalers, metrics, and DataFrame operations.
+4. **Python Package (`python/ztab/`, `hatchling` + `cffi`)** — `scikit-learn`-compatible estimators (`Pipeline`, `get_params`/`clone`), `ztab.DataFrame`, and `ztab.metrics`, with lazy 1× resident Metal GPU weight caching across calls.
 
 ## Supported Models
 
-### Classic ML Suite (Pure Zig)
+### Classic ML & Unsupervised Suite (Pure Zig)
 
 | Model | Flag | Capabilities |
 |---|---|---|
@@ -15,7 +22,13 @@ Everything compiles into a single **`~1.1 MB`** native binary (`zig-out/bin/ztab
 | **CatBoost (Oblivious Trees)** | `--model catboost` | Symmetric oblivious decision trees (branchless bitmask leaf indexing, optimal `nan_right` routing) + CatBoost-style JSON import/export (`--catboost-load`/`--catboost-save`) |
 | **Random Forest / ExtraTrees** | `--model rf`, `--model et` | Gini / MSE trees with native NaN routing, feature subsampling, bootstrap sampling, plus ExtraTrees OOB bootstrap p-value check |
 | **Ridge / Logistic Regression** | `--model ridge`, `--model logreg` | Train-only standardization (NaN -> 0), exact `f64` Cholesky Ridge & Nesterov accelerated L2 binary/multiclass softmax |
+| **Lasso / ElasticNet** | `--model lasso`, `--model elasticnet` | Coordinate-descent L1/L2 linear regression (`--alpha`, `--l1-ratio`) |
+| **GaussianNB** | `--model nb` | Exact Gaussian Naive Bayes with variance smoothing |
+| **KNN** | `--model knn` | SIMD (`@Vector(8, f32)`) parallel Euclidean/Manhattan classification & regression (`--k`) |
+| **SVC / SVR** | `--model svm` | Platt SMO linear/RBF kernel SVM (binary, OvR multiclass, epsilon-SVR; `--kernel`, `--gamma`) |
 | **Tabular ResNet-MLP** | `--model mlp` | Trainable LayerNorm + SiLU residual MLP with missingness indicators, full analytical backprop, cosine LR schedule, and AdamW |
+| **PCA / TruncatedSVD** | `--model pca` | Jacobi eigendecomposition (primal/dual, `--n-components`) |
+| **K-Means / DBSCAN** | `--model kmeans`, `--model dbscan` | Parallel SIMD k-means++ Lloyd's clustering (`--k`) & DBSCAN density clustering (`--eps`, `--min-samples`) |
 
 ### Tabular Foundation Models & Synthetic Prior
 
@@ -147,7 +160,26 @@ Steady-state per-pass time is `(ens=4 - ens=1) / 3` using end-to-end CSV `infer=
 | **Diabetes** | `et` | `15 ms` | **`8.1 ms`** (`3 ms`) | `46.8 ms` | **`1.9×`** (`5.8×` vs sklearn) |
 | **Diabetes** | `mlp` | `1449 ms` | **`206.9 ms`** (`200 ms`) | — | **`7.0×`** |
 
+### 5. Python `ztab` Package Parity & Warm Metal GPU Timings (`v0.2.0`)
+
+Verified via `pytest python/tests/test_ztab.py -v -s` (6/6 passed in `1.54 s`, Apple M5 Ultra, `libztab.dylib` resident Metal GPU handles, `512 train + 128 test × 20 features`, `precision="f16"`):
+
+| Foundation Model | Warm In-Process Wall (avg of 3) | ROC-AUC |
+|---|---:|---:|
+| **TabICL v2** | **`10.20 ms`** | `0.9983` |
+| **Kumo-Small** | **`10.70 ms`** | `0.9983` |
+| **TabPFN v2.6** | **`17.39 ms`** | `0.9896` |
+| **TabPFN v3.5** | **`24.04 ms`** | `1.0000` |
+| **Causilo 1.5** | **`40.51 ms`** | `1.0000` |
+
+- **DataFrame**: `read_csv`, `read_parquet`, `read_arrow` (Feather uncompressed), `read_npy`, `filter`, `sort`, `groupby`, `join`, `describe`, and `to_parquet` round-trip match `pandas`/`pyarrow`/`numpy`.
+- **Metrics & Preprocessing**: `roc_auc_score` (`atol=1e-5`), `average_precision_score` (`atol=2e-3`), binary & 3-class macro `f1_score` (`atol=1e-5`), `log_loss` (`atol=1e-4`), `r2_score` (`atol=1e-5`), and `StandardScaler`/`MinMaxScaler`/`RobustScaler` (`atol=1e-4`) match `scikit-learn`.
+- **Classic ML & Unsupervised**: `Ridge` (on standardized inputs, `rtol=1e-4, atol=1e-3`), `GaussianNB` (`atol=1e-4`), `KNeighborsClassifier` (`atol=1e-5`), `PCA` (collinear `|cos| > 0.999`), `KMeans` (`ARI > 0.95`), `DBSCAN`, `SVC`, `Lasso`, `ElasticNet`, GBDTs, Forests, `MLP`, and `sklearn.pipeline.Pipeline` all pass.
+
 ### Caveats & Limitations
+
+- **Local path dependency**: `build.zig.zon` references sibling `../zbiokit-commons` (v0.11.2) for Parquet/Arrow IPC/`.npy`/`.npz` I/O. Standalone builds without that sibling checkout require vendoring or switching to a fetched dependency URL.
+- **Ridge standardization**: `ztab.Ridge` standardizes features internally before applying L2 penalty `alpha`, whereas `sklearn.linear_model.Ridge` does not — compare on standardized features for exact parity.
 
 - **Class count limits**: TabICL v2, TabPFN v2.6, Kumo-Tabular, and Causilo 1.5 use their native `<= 10`-class heads (ECOC / multi-class extension is not yet implemented for those). TabPFN v3.5 supports up to **160 classes** natively via `ManyClassDecoder`.
 - **Preprocessing parity**: Foundation model CSV mode uses train-only standardization (plus `log` sigma-clipping for Kumo) and native missing-value handling, without the full multi-view power/rank-Gaussian preprocessing recipes used by default Python wrappers — accuracy on heavily skewed features may benefit from `--ensemble K` or upstream preprocessing.
@@ -176,6 +208,15 @@ zig build test --summary all
 ### Examples
 
 ```bash
+# DataFrame tools (CSV / Parquet / Arrow IPC / Feather / NPY / NPZ)
+./zig-out/bin/ztab --df-info train.csv
+./zig-out/bin/ztab --df-convert train.csv --out train.parquet
+./zig-out/bin/ztab --model lgbm --task classification --train train.parquet --target label --cv 5
+
+# Python package (scikit-learn compatible, zero-install dev mode)
+PYTHONPATH=python uv run --no-project --with numpy --with cffi --with pytest \
+  --with scikit-learn --with pandas --with pyarrow pytest python/tests/test_ztab.py -v -s
+
 # Generate a filtered synthetic tabular dataset using NanoTabICL's SCM prior
 ./zig-out/bin/ztab --gen-prior synth.csv --n-rows 500 --n-features 12 \
   --task classification --n-classes 3 --seed 42 --filter
