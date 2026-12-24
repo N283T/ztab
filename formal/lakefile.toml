@@ -1,0 +1,6 @@
+name = "ztab_formal"
+version = "0.1.0"
+defaultTargets = ["ZtabFormal"]
+
+[[lean_lib]]
+name = "ZtabFormal"

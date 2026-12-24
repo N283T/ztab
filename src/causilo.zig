@@ -868,11 +868,9 @@ fn runCausiloAttn(
         try eng.linear(q_normed, attn.q_proj, sc.q, nq, false, diag);
         try eng.linear(kv_normed, attn.kv_proj, sc.kv_tmp, nkv, false, diag);
     }
-    try eng.splitKv(sc.kv_tmp, sc.k, sc.v, nkv, W, diag);
-
-    // unit_rms on Q and K heads (clamp mean_sq to FLT_EPS!)
-    try eng.rmsNormClamp(sc.q, null, sc.q, nq * H, hd, FLT_EPS, true, diag);
-    try eng.rmsNormClamp(sc.k, null, sc.k, nkv * H, hd, FLT_EPS, true, diag);
+    // Theorem 2: fused split_kv + unit_rms (clamp mean_sq to FLT_EPS!) in 1 pass
+    try eng.splitKvRopeRmsNorm(sc.kv_tmp, sc.k, sc.v, B, Lk, H, hd, false, 0.0, true, FLT_EPS, true, diag);
+    try eng.qRopeRmsNormScale(sc.q, null, B, Lq, H, hd, false, 0.0, true, FLT_EPS, true, 0, diag);
 
     if (attn.scaling) |bs| {
         const n_ht = nq * H;

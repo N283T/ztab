@@ -49,10 +49,11 @@ const GateMlp = struct {
 };
 
 const KumoBlock = struct {
-    query_norm: metal.Buffer, // [D]
-    kv_norm: metal.Buffer, // [D]
-    q_proj: compute.Linear, // [D, D]
-    kv_proj: compute.Linear, // [2D, D] fused KV
+    query_norm: ?metal.Buffer = null, // [D] (null when folded into qkv_proj)
+    kv_norm: ?metal.Buffer = null, // [D] (null when folded into qkv_proj)
+    qkv_proj: ?compute.Linear = null, // [3D, D] Lean Theorem 1 folded self-attn QKV
+    q_proj: ?compute.Linear = null, // [D, D]
+    kv_proj: ?compute.Linear = null, // [2D, D] fused KV
     out_proj: compute.Linear, // [D, D]
     head_scale: ?metal.Buffer = null, // [H] on GPU (LogScale / GatedLogScale)
     gate: ?GateMlp = null, // GatedLogScale only
@@ -62,10 +63,11 @@ const KumoBlock = struct {
 
     fn deinit(self: KumoBlock, allocator: Allocator) void {
         _ = allocator;
-        self.query_norm.deinit();
-        self.kv_norm.deinit();
-        self.q_proj.deinit();
-        self.kv_proj.deinit();
+        if (self.query_norm) |b| b.deinit();
+        if (self.kv_norm) |b| b.deinit();
+        if (self.qkv_proj) |l| l.deinit();
+        if (self.q_proj) |l| l.deinit();
+        if (self.kv_proj) |l| l.deinit();
         self.out_proj.deinit();
         if (self.head_scale) |hs| hs.deinit();
         if (self.gate) |g| g.deinit();
@@ -215,9 +217,9 @@ pub const Model = struct {
             var b3: [160]u8 = undefined;
             const ind_pts = try eng.loadF32Tensor(&store, std.fmt.bufPrint(&b1, "row_embedding.col_blocks.{d}.inducing_points", .{i}) catch unreachable, diag);
             errdefer ind_pts.deinit();
-            const ind_blk = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b2, "row_embedding.col_blocks.{d}.inducing_block", .{i}) catch unreachable, diag);
+            const ind_blk = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b2, "row_embedding.col_blocks.{d}.inducing_block", .{i}) catch unreachable, false, diag);
             errdefer ind_blk.deinit(allocator);
-            const out_blk = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b3, "row_embedding.col_blocks.{d}.output_block", .{i}) catch unreachable, diag);
+            const out_blk = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b3, "row_embedding.col_blocks.{d}.output_block", .{i}) catch unreachable, false, diag);
             col_blocks[i] = .{ .inducing_points = ind_pts, .inducing_block = ind_blk, .output_block = out_blk };
             cb_loaded += 1;
         }
@@ -230,7 +232,8 @@ pub const Model = struct {
         }
         for (0..cfg.num_embedding_layers) |i| {
             var b1: [160]u8 = undefined;
-            row_blocks[i] = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b1, "row_embedding.row_blocks.{d}", .{i}) catch unreachable, diag);
+            const fold_self = (i < cfg.num_embedding_layers - 1);
+            row_blocks[i] = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b1, "row_embedding.row_blocks.{d}", .{i}) catch unreachable, fold_self, diag);
             rb_loaded += 1;
         }
         const row_norm = try eng.loadF32Tensor(&store, "row_embedding.norm.weight", diag);
@@ -248,7 +251,7 @@ pub const Model = struct {
         }
         for (0..cfg.num_icl_layers) |i| {
             var b1: [160]u8 = undefined;
-            icl_layers[i] = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b1, "icl_block.layers.{d}", .{i}) catch unreachable, diag);
+            icl_layers[i] = try loadKumoBlock(allocator, eng, &store, std.fmt.bufPrint(&b1, "icl_block.layers.{d}", .{i}) catch unreachable, false, diag);
             il_loaded += 1;
         }
         const icl_norm = try eng.loadF32Tensor(&store, "icl_block.norm.weight", diag);
@@ -483,7 +486,7 @@ pub const Model = struct {
             // 3. Interleaved Column + Row Encoder (same command buffer, zero sync, tight scratch!)
             const max_nq_emb = @max(@max(C * M_ind, C * R), R * KC);
             const max_nkv_emb = @max(@max(C * n_train, C * M_ind), R * KC);
-            const emb_sc = try KumoScratch.init(eng, max_nq_emb, max_nkv_emb, cell_D, self.cfg.num_embedding_heads, cell_D * 2, false, diag);
+            const emb_sc = try KumoScratch.init(eng, max_nq_emb, max_nkv_emb, cell_D, self.cfg.num_embedding_heads, cell_D * 2, false, true, diag);
             defer emb_sc.deinit();
 
             const col_buf = try eng.allocF32Uninit(C * R * cell_D, diag);
@@ -550,7 +553,7 @@ pub const Model = struct {
         {
             const kv_heads_q = self.cfg.num_icl_kv_heads_for_query;
             const use_gqa = kv_heads_q < self.cfg.num_icl_heads;
-            const icl_sc = try KumoScratch.init(eng, R, n_train, icl_D, self.cfg.num_icl_heads, icl_D * 2, use_gqa, diag);
+            const icl_sc = try KumoScratch.init(eng, R, n_train, icl_D, self.cfg.num_icl_heads, icl_D * 2, use_gqa, false, diag);
             defer icl_sc.deinit();
             const n_icl = self.cfg.num_icl_layers;
 
@@ -737,7 +740,7 @@ const KumoScratch = struct {
     q: metal.Buffer, // FP32
     k: metal.Buffer, // FP32
     v: metal.Buffer, // FP32
-    qkv_tmp: metal.Buffer, // FP32 [2*max_nkv * D]
+    qkv_tmp: metal.Buffer, // FP32 [max(3*max_nq if need_qkv3, 2*max_nkv) * D]
     k_gqa: ?metal.Buffer, // FP32 (GQA only)
     v_gqa: ?metal.Buffer, // FP32 (GQA only)
     attn_out: metal.Buffer, // FP32
@@ -747,16 +750,17 @@ const KumoScratch = struct {
     gate_hid: metal.Buffer, // FP32
     gate_out: metal.Buffer, // FP32
 
-    fn init(eng: *compute.Engine, max_nq: usize, max_nkv: usize, D: usize, H: usize, d_ff: usize, need_gqa: bool, diag: *metal.Diag) !KumoScratch {
+    fn init(eng: *compute.Engine, max_nq: usize, max_nkv: usize, D: usize, H: usize, d_ff: usize, need_gqa: bool, need_qkv3: bool, diag: *metal.Diag) !KumoScratch {
         const q_n = max_nq * D;
         const kv_n = max_nkv * D;
+        const qkv_n = @max(if (need_qkv3) 3 * q_n else 0, 2 * kv_n);
         return .{
             .q_norm = try eng.allocActUninit(q_n, diag),
             .kv_norm = try eng.allocActUninit(kv_n, diag),
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
-            .qkv_tmp = try eng.allocF32Uninit(2 * kv_n, diag),
+            .qkv_tmp = try eng.allocF32Uninit(qkv_n, diag),
             .k_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
             .v_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
             .attn_out = try eng.allocF32Uninit(q_n, diag),
@@ -807,32 +811,32 @@ fn runKumoBlock(
     const nq = B * Lq;
     const nkv = B * Lk;
 
-    // 1. Pre-RMSNorm (distinct query_norm & kv_norm weights in Kumo!) + Q & fused KV
-    try eng.rmsNormAct(q_in, blk.query_norm, sc.q_norm, nq, D, FLT_EPS, diag);
-    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
-    try eng.rmsNormAct(kv_in_opt orelse q_in, blk.kv_norm, sc.kv_norm, nkv, D, FLT_EPS, diag);
-    try eng.linearActIn(sc.kv_norm, blk.kv_proj, sc.qkv_tmp, nkv, false, diag);
-    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, nkv, D, diag);
-
-    // 2. Optional RoPE (before Q/K RMSNorm!)
-    if (use_rope) {
-        try eng.rope1d(sc.q, B, Lq, H, hd, ROPE_THETA, false, diag);
-        try eng.rope1d(sc.k, B, Lk, Hkv, hd, ROPE_THETA, false, diag);
+    // 1. Pre-RMSNorm + Q/KV projection + Lean Theorem 1/2 fused post-ops
+    const fused_un_gated_scale: ?metal.Buffer = if (blk.head_scale != null and blk.gate == null) blk.head_scale else null;
+    if (kv_in_opt == null and blk.qkv_proj != null) {
+        // Theorem 1: norm weights are pre-folded into qkv_proj -> 1 unweighted rmsNorm + 1 fused QKV GEMM
+        try eng.rmsNormAct(q_in, null, sc.q_norm, nq, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.q_norm, blk.qkv_proj.?, sc.qkv_tmp, nq, false, diag);
+        try eng.splitQkv(sc.qkv_tmp, sc.q, sc.k, sc.v, nq, D, diag);
+        try eng.qRopeRmsNormScale(sc.k, null, B, Lk, Hkv, hd, use_rope, ROPE_THETA, true, QK_EPS, false, key_len_for_scale, diag);
+        try eng.qRopeRmsNormScale(sc.q, fused_un_gated_scale, B, Lq, H, hd, use_rope, ROPE_THETA, true, QK_EPS, false, key_len_for_scale, diag);
+    } else {
+        try eng.rmsNormAct(q_in, blk.query_norm, sc.q_norm, nq, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, nq, false, diag);
+        try eng.rmsNormAct(kv_in_opt orelse q_in, blk.kv_norm, sc.kv_norm, nkv, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.kv_norm, blk.kv_proj.?, sc.qkv_tmp, nkv, false, diag);
+        // Theorem 2: fused split_kv + optional RoPE + head-wise QK-RMSNorm in 1 pass
+        try eng.splitKvRopeRmsNorm(sc.qkv_tmp, sc.k, sc.v, B, Lk, Hkv, hd, use_rope, ROPE_THETA, true, QK_EPS, false, diag);
+        try eng.qRopeRmsNormScale(sc.q, fused_un_gated_scale, B, Lq, H, hd, use_rope, ROPE_THETA, true, QK_EPS, false, key_len_for_scale, diag);
     }
 
-    // 3. Head-wise Q/K RMSNorm (weight=null, eps=1e-6)
-    try eng.rmsNorm(sc.q, null, sc.q, nq * H, hd, QK_EPS, diag);
-    try eng.rmsNorm(sc.k, null, sc.k, nkv * Hkv, hd, QK_EPS, diag);
-
-    // 4. Optional LogScale / GatedLogScale (ZERO sync! gate MLP runs on UNSCALED Q!)
+    // 2. GatedLogScale only (un-gated LogScale was already fused into qRopeRmsNormScale!)
     if (blk.head_scale) |hs| {
         if (blk.gate) |g| {
             const n_heads_tot = nq * H;
             try eng.linearGelu(sc.q, g.fc0, sc.gate_hid, n_heads_tot, diag);
             try eng.linear(sc.gate_hid, g.fc2, sc.gate_out, n_heads_tot, false, diag);
             try eng.logScaleApply(sc.q, hs, sc.gate_out, nq, H, hd, key_len_for_scale, diag);
-        } else {
-            try eng.logScaleApply(sc.q, hs, null, nq, H, hd, key_len_for_scale, diag);
         }
     }
 
@@ -865,11 +869,10 @@ fn runKumoIclGqaBlock(
     const ctx_buf = row_repr.sub(0, n_train * D * @sizeOf(f32));
     const tst_buf = row_repr.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
 
-    // Project fused KV from key_value_norm(ctx) ONCE with all H heads
+    // Project fused KV from key_value_norm(ctx) ONCE with all H heads (fused split + QK-RMSNorm)
     try eng.rmsNormAct(ctx_buf, blk.kv_norm, sc.kv_norm, n_train, D, FLT_EPS, diag);
-    try eng.linearActIn(sc.kv_norm, blk.kv_proj, sc.qkv_tmp, n_train, false, diag);
-    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, n_train, D, diag);
-    try eng.rmsNorm(sc.k, null, sc.k, n_train * H, hd, QK_EPS, diag);
+    try eng.linearActIn(sc.kv_norm, blk.kv_proj.?, sc.qkv_tmp, n_train, false, diag);
+    try eng.splitKvRopeRmsNorm(sc.qkv_tmp, sc.k, sc.v, 1, n_train, H, hd, false, 0.0, true, QK_EPS, false, diag);
 
     // Slice leading kv_heads_q heads for query rows (ZERO sync!)
     const gqa_w = kv_heads_q * hd;
@@ -878,48 +881,41 @@ fn runKumoIclGqaBlock(
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-    // 1. Context rows (0..n_train) attend to FULL H KV heads (skipped on last layer)
+    // Theorem 4 (kumo_gqa_batch_equiv): batch ctx+tst together for ALL row-wise ops; split ONLY SDPA!
     if (!is_last) {
-        try eng.rmsNormAct(ctx_buf, blk.query_norm, sc.q_norm, n_train, D, FLT_EPS, diag);
-        try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, n_train, false, diag);
-        try eng.rmsNorm(sc.q, null, sc.q, n_train * H, hd, QK_EPS, diag);
-        if (blk.head_scale) |hs| {
-            try eng.logScaleApply(sc.q, hs, null, n_train, H, hd, n_train, diag);
-        }
-        try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, 1, n_train, n_train, H, H, hd, scale, 0, diag);
-        try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_train, false, diag);
-        try eng.addRmsNormAct(ctx_buf, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_train, D, FLT_EPS, diag);
-        try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_train, diag);
-        try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, ctx_buf, n_train, true, diag);
-    }
+        try eng.rmsNormAct(row_repr, blk.query_norm, sc.q_norm, R, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, R, false, diag);
+        try eng.qRopeRmsNormScale(sc.q, blk.head_scale, 1, R, H, hd, false, 0.0, true, QK_EPS, false, n_train, diag);
 
-    // 2. Query rows (n_train..R) attend to sliced kv_heads_q KV heads (GQA)
-    const dst = if (is_last) test_out else tst_buf;
-    try eng.rmsNormAct(tst_buf, blk.query_norm, sc.q_norm, n_test, D, FLT_EPS, diag);
-    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, n_test, false, diag);
-    try eng.rmsNorm(sc.q, null, sc.q, n_test * H, hd, QK_EPS, diag);
-    if (blk.head_scale) |hs| {
-        try eng.logScaleApply(sc.q, hs, null, n_test, H, hd, n_train, diag);
+        const q_ctx = sc.q.sub(0, n_train * D * @sizeOf(f32));
+        const q_tst = sc.q.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
+        const a_ctx = sc.attn_out.sub(0, n_train * D * @sizeOf(f32));
+        const a_tst = sc.attn_out.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
+        try eng.sdpaBatched(q_ctx, sc.k, sc.v, a_ctx, 1, n_train, n_train, H, H, hd, scale, 0, diag);
+        try eng.sdpaBatched(q_tst, sc.k_gqa.?, sc.v_gqa.?, a_tst, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
+
+        try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, R, false, diag);
+        try eng.addRmsNormAct(row_repr, sc.proj_out, blk.mlp_norm, sc.mlp_norm, R, D, FLT_EPS, diag);
+        try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, R, diag);
+        try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, row_repr, R, true, diag);
+    } else {
+        try eng.rmsNormAct(tst_buf, blk.query_norm, sc.q_norm, n_test, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, n_test, false, diag);
+        try eng.qRopeRmsNormScale(sc.q, blk.head_scale, 1, n_test, H, hd, false, 0.0, true, QK_EPS, false, n_train, diag);
+        try eng.sdpaBatched(sc.q, sc.k_gqa.?, sc.v_gqa.?, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
+        try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_test, false, diag);
+        try eng.copyF32(tst_buf, test_out, n_test * D, diag);
+        try eng.addRmsNormAct(test_out, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_test, D, FLT_EPS, diag);
+        try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_test, diag);
+        try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, test_out, n_test, true, diag);
     }
-    try eng.sdpaBatched(sc.q, sc.k_gqa.?, sc.v_gqa.?, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
-    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_test, false, diag);
-    if (is_last) try eng.copyF32(tst_buf, dst, n_test * D, diag);
-    try eng.addRmsNormAct(dst, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_test, D, FLT_EPS, diag);
-    try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_test, diag);
-    try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, dst, n_test, true, diag);
-    _ = R;
 }
 
-fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !KumoBlock {
+fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, prefix: []const u8, fold_self_qkv: bool, diag: *metal.Diag) !KumoBlock {
     var k1: [192]u8 = undefined;
     var k2: [192]u8 = undefined;
 
-    const query_norm = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.query_norm.weight", .{prefix}) catch unreachable, diag);
-    errdefer query_norm.deinit();
-    const kv_norm = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.key_value_norm.weight", .{prefix}) catch unreachable, diag);
-    errdefer kv_norm.deinit();
-
-    // Split qkv_lin [3D, D] -> Q [D, D] + fused KV [2D, D] (distinct query_norm & key_value_norm weights)
+    // Split or fold qkv_lin [3D, D] (Lean Theorem 1: fold distinct query_norm & kv_norm weights for self-attn!)
     const qkv_wk = std.fmt.bufPrint(&k1, "{s}.attn.qkv_lin.weight", .{prefix}) catch unreachable;
     const qkv_bk = std.fmt.bufPrint(&k2, "{s}.attn.qkv_lin.bias", .{prefix}) catch unreachable;
     const winfo = store.get(qkv_wk) orelse return error.TensorNotFound;
@@ -935,27 +931,68 @@ fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.St
         _ = try store.readF32Into(qkv_bk, full_b.?);
     }
 
-    const wq = try eng.makeWeightFromF32(full_w[0 .. D * D], D, D, diag);
-    errdefer wq.deinit();
-    var bq: ?metal.Buffer = null;
-    if (full_b) |fb| {
-        const bbuf = try eng.allocF32Uninit(D, diag);
-        @memcpy(bbuf.slice(f32)[0..D], fb[0..D]);
-        bq = bbuf;
-    }
-    errdefer if (bq) |b| b.deinit();
-    const q_proj: compute.Linear = .{ .w = wq, .b = bq };
+    var query_norm: ?metal.Buffer = null;
+    errdefer if (query_norm) |b| b.deinit();
+    var kv_norm: ?metal.Buffer = null;
+    errdefer if (kv_norm) |b| b.deinit();
+    var qkv_proj: ?compute.Linear = null;
+    errdefer if (qkv_proj) |l| l.deinit();
+    var q_proj: ?compute.Linear = null;
+    errdefer if (q_proj) |l| l.deinit();
+    var kv_proj: ?compute.Linear = null;
+    errdefer if (kv_proj) |l| l.deinit();
 
-    const wkv = try eng.makeWeightFromF32(full_w[D * D .. 3 * D * D], 2 * D, D, diag);
-    errdefer wkv.deinit();
-    var bkv: ?metal.Buffer = null;
-    if (full_b) |fb| {
-        const bbuf = try eng.allocF32Uninit(2 * D, diag);
-        @memcpy(bbuf.slice(f32)[0 .. 2 * D], fb[D .. 3 * D]);
-        bkv = bbuf;
+    if (fold_self_qkv) {
+        const qn_host = try std.heap.smp_allocator.alloc(f32, D);
+        defer std.heap.smp_allocator.free(qn_host);
+        const kn_host = try std.heap.smp_allocator.alloc(f32, D);
+        defer std.heap.smp_allocator.free(kn_host);
+        _ = try store.readF32Into(std.fmt.bufPrint(&k1, "{s}.query_norm.weight", .{prefix}) catch unreachable, qn_host);
+        _ = try store.readF32Into(std.fmt.bufPrint(&k2, "{s}.key_value_norm.weight", .{prefix}) catch unreachable, kn_host);
+        for (0..D) |r| {
+            for (0..D) |c| {
+                full_w[r * D + c] = @floatCast(@as(f64, full_w[r * D + c]) * @as(f64, qn_host[c]));
+            }
+        }
+        for (D..3 * D) |r| {
+            for (0..D) |c| {
+                full_w[r * D + c] = @floatCast(@as(f64, full_w[r * D + c]) * @as(f64, kn_host[c]));
+            }
+        }
+        const wqkv = try eng.makeWeightFromF32(full_w, 3 * D, D, diag);
+        errdefer wqkv.deinit();
+        var bqkv: ?metal.Buffer = null;
+        if (full_b) |fb| {
+            const bbuf = try eng.allocF32Uninit(3 * D, diag);
+            @memcpy(bbuf.slice(f32)[0 .. 3 * D], fb);
+            bqkv = bbuf;
+        }
+        qkv_proj = .{ .w = wqkv, .b = bqkv };
+    } else {
+        query_norm = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.query_norm.weight", .{prefix}) catch unreachable, diag);
+        kv_norm = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k2, "{s}.key_value_norm.weight", .{prefix}) catch unreachable, diag);
+
+        const wq = try eng.makeWeightFromF32(full_w[0 .. D * D], D, D, diag);
+        errdefer wq.deinit();
+        var bq: ?metal.Buffer = null;
+        if (full_b) |fb| {
+            const bbuf = try eng.allocF32Uninit(D, diag);
+            @memcpy(bbuf.slice(f32)[0..D], fb[0..D]);
+            bq = bbuf;
+        }
+        errdefer if (bq) |b| b.deinit();
+        q_proj = .{ .w = wq, .b = bq };
+
+        const wkv = try eng.makeWeightFromF32(full_w[D * D .. 3 * D * D], 2 * D, D, diag);
+        errdefer wkv.deinit();
+        var bkv: ?metal.Buffer = null;
+        if (full_b) |fb| {
+            const bbuf = try eng.allocF32Uninit(2 * D, diag);
+            @memcpy(bbuf.slice(f32)[0 .. 2 * D], fb[D .. 3 * D]);
+            bkv = bbuf;
+        }
+        kv_proj = .{ .w = wkv, .b = bkv };
     }
-    const kv_proj: compute.Linear = .{ .w = wkv, .b = bkv };
-    errdefer kv_proj.deinit();
 
     const out_proj = try eng.loadLinear(
         store,
@@ -1017,6 +1054,7 @@ fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.St
     return .{
         .query_norm = query_norm,
         .kv_norm = kv_norm,
+        .qkv_proj = qkv_proj,
         .q_proj = q_proj,
         .kv_proj = kv_proj,
         .out_proj = out_proj,

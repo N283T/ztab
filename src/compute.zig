@@ -16,6 +16,7 @@ pub const metal = @import("metal.zig");
 const st = @import("safetensors.zig");
 
 pub const shader_source: [:0]const u8 = @embedFile("shaders/ops.metal");
+pub const mpp_shader_source: [:0]const u8 = @embedFile("shaders/mpp_gemm.metal");
 
 pub const DeviceMode = enum {
     auto,
@@ -239,11 +240,101 @@ pub const Pool = struct {
 // High-Level Compute Engine (Metal + CPU)
 // ============================================================================
 
+pub const ProfCat = enum {
+    gemm_f32,
+    gemm_f16,
+    gemm_bf16,
+    gemm_q8,
+    sdpa_flash_f32,
+    sdpa_flash_f16,
+    sdpa_batched,
+    norm,
+    add_norm,
+    rope,
+    qassmax,
+    log_scale,
+    split_qkv,
+    split_kv,
+    swiglu_split,
+    layout,
+    elem,
+    other,
+};
+
+pub const ShapeStat = struct {
+    cat: ProfCat = .other,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    d: u32 = 0,
+    count: usize = 0,
+    gpu_us: f64 = 0.0,
+};
+
+pub const Profiler = struct {
+    const N_CATS = 18;
+    const MAX_SHAPES = 96;
+
+    counts: [N_CATS]usize = @splat(0),
+    gpu_us: [N_CATS]f64 = @splat(0.0),
+    wall_us: [N_CATS]f64 = @splat(0.0),
+    alloc_count: usize = 0,
+    alloc_bytes: usize = 0,
+    alloc_wall_us: f64 = 0.0,
+    shapes: [MAX_SHAPES]ShapeStat = @splat(.{}),
+    n_shapes: usize = 0,
+
+    pub fn reset(self: *Profiler) void {
+        self.* = .{};
+    }
+
+    pub fn record(self: *Profiler, cat: ProfCat, gpu_us: f64, wall_us: f64, a: usize, b: usize, c: usize, d: usize) void {
+        const ci = @backingInt(cat);
+        self.counts[ci] += 1;
+        self.gpu_us[ci] += gpu_us;
+        self.wall_us[ci] += wall_us;
+        if (a == 0 and b == 0 and c == 0 and d == 0) return;
+        const au: u32 = @intCast(@min(a, std.math.maxInt(u32)));
+        const bu: u32 = @intCast(@min(b, std.math.maxInt(u32)));
+        const cu: u32 = @intCast(@min(c, std.math.maxInt(u32)));
+        const du: u32 = @intCast(@min(d, std.math.maxInt(u32)));
+        for (self.shapes[0..self.n_shapes]) |*s| {
+            if (s.cat == cat and s.a == au and s.b == bu and s.c == cu and s.d == du) {
+                s.count += 1;
+                s.gpu_us += gpu_us;
+                return;
+            }
+        }
+        if (self.n_shapes < MAX_SHAPES) {
+            self.shapes[self.n_shapes] = .{ .cat = cat, .a = au, .b = bu, .c = cu, .d = du, .count = 1, .gpu_us = gpu_us };
+            self.n_shapes += 1;
+        }
+    }
+};
+
+fn nowUs() f64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(f64, @floatFromInt(ts.sec)) * 1e6 + @as(f64, @floatFromInt(ts.nsec)) * 1e-3;
+}
+
 pub const Engine = struct {
     dev: metal.Device,
     pool: *Pool,
     precision: WeightDType = .f32,
     dummy_buf: metal.Buffer,
+    profile_enabled: bool = false,
+    prof: Profiler = .{},
+    last_gpu_us: f64 = 0.0,
+    batched_gpu_us: f64 = 0.0,
+    has_mpp: bool = false,
+    mpp_lib: ?metal.Id = null,
+    p_mpp_gemm_f32: metal.Pipeline = .{},
+    p_mpp_gemm_f16: metal.Pipeline = .{},
+    p_mpp_gemm_f16_x16_y32: metal.Pipeline = .{},
+    p_mpp_gemm_f16_x16_y16: metal.Pipeline = .{},
+    p_mpp_gemm_f16_x32_y16: metal.Pipeline = .{},
+    p_mpp_gemm_bf16: metal.Pipeline = .{},
 
     // Cached Metal pipelines
     p_gemm_f32: metal.Pipeline = .{},
@@ -277,12 +368,16 @@ pub const Engine = struct {
     p_rope: metal.Pipeline = .{},
     p_qassmax: metal.Pipeline = .{},
     p_sdpa: metal.Pipeline = .{},
+    p_sdpa_flash_f32_d16: metal.Pipeline = .{},
     p_sdpa_flash_f32_d32: metal.Pipeline = .{},
     p_sdpa_flash_f32_d64: metal.Pipeline = .{},
     p_sdpa_flash_f32_d128: metal.Pipeline = .{},
+    p_sdpa_flash_f16_d16: metal.Pipeline = .{},
     p_sdpa_flash_f16_d32: metal.Pipeline = .{},
     p_sdpa_flash_f16_d64: metal.Pipeline = .{},
     p_sdpa_flash_f16_d128: metal.Pipeline = .{},
+    p_split_kv_rope_rmsnorm: metal.Pipeline = .{},
+    p_q_rope_rmsnorm_scale: metal.Pipeline = .{},
     p_transpose_rce: metal.Pipeline = .{},
     p_slice_kv_heads: metal.Pipeline = .{},
     p_copy_f32: metal.Pipeline = .{},
@@ -361,12 +456,16 @@ pub const Engine = struct {
             eng.p_rope = try eng.dev.pipeline("rope_1d", diag);
             eng.p_qassmax = try eng.dev.pipeline("qassmax_apply", diag);
             eng.p_sdpa = try eng.dev.pipeline("sdpa_batched", diag);
+            eng.p_sdpa_flash_f32_d16 = try eng.dev.pipeline("sdpa_flash_f32_d16", diag);
             eng.p_sdpa_flash_f32_d32 = try eng.dev.pipeline("sdpa_flash_f32_d32", diag);
             eng.p_sdpa_flash_f32_d64 = try eng.dev.pipeline("sdpa_flash_f32_d64", diag);
             eng.p_sdpa_flash_f32_d128 = try eng.dev.pipeline("sdpa_flash_f32_d128", diag);
+            eng.p_sdpa_flash_f16_d16 = try eng.dev.pipeline("sdpa_flash_f16_d16", diag);
             eng.p_sdpa_flash_f16_d32 = try eng.dev.pipeline("sdpa_flash_f16_d32", diag);
             eng.p_sdpa_flash_f16_d64 = try eng.dev.pipeline("sdpa_flash_f16_d64", diag);
             eng.p_sdpa_flash_f16_d128 = try eng.dev.pipeline("sdpa_flash_f16_d128", diag);
+            eng.p_split_kv_rope_rmsnorm = try eng.dev.pipeline("split_kv_rope_rmsnorm", diag);
+            eng.p_q_rope_rmsnorm_scale = try eng.dev.pipeline("q_rope_rmsnorm_scale", diag);
             eng.p_transpose_rce = try eng.dev.pipeline("transpose_rce", diag);
             eng.p_slice_kv_heads = try eng.dev.pipeline("slice_kv_heads", diag);
             eng.p_copy_f32 = try eng.dev.pipeline("copy_f32", diag);
@@ -382,6 +481,35 @@ pub const Engine = struct {
             eng.p_split_kv = try eng.dev.pipeline("split_kv", diag);
             eng.p_swiglu_split_mul_f32 = try eng.dev.pipeline("swiglu_split_mul_f32", diag);
             eng.p_swiglu_split_mul_f16 = try eng.dev.pipeline("swiglu_split_mul_f16", diag);
+
+            // Optional Metal 4 MPP TensorOps Neural Accelerator GEMMs (macOS 26+/M5+)
+            var mpp_diag: metal.Diag = .{};
+            if (eng.dev.compileLibraryOpt(mpp_shader_source, 0x40000, &mpp_diag)) |mlib| {
+                const mf32 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f32_nt", &mpp_diag);
+                const mf16 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_nt", &mpp_diag);
+                const m1632 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x16_y32_nt", &mpp_diag);
+                const m1616 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x16_y16_nt", &mpp_diag);
+                const m3216 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_f16_x32_y16_nt", &mpp_diag);
+                const mbf16 = eng.dev.pipelineFromLib(mlib, "mpp_gemm_bf16_nt", &mpp_diag);
+                if (mf32 != null and mf16 != null and m1632 != null and m1616 != null and m3216 != null and mbf16 != null) {
+                    eng.mpp_lib = mlib;
+                    eng.p_mpp_gemm_f32 = mf32.?;
+                    eng.p_mpp_gemm_f16 = mf16.?;
+                    eng.p_mpp_gemm_f16_x16_y32 = m1632.?;
+                    eng.p_mpp_gemm_f16_x16_y16 = m1616.?;
+                    eng.p_mpp_gemm_f16_x32_y16 = m3216.?;
+                    eng.p_mpp_gemm_bf16 = mbf16.?;
+                    eng.has_mpp = true;
+                } else {
+                    if (mf32) |p| p.deinit();
+                    if (mf16) |p| p.deinit();
+                    if (m1632) |p| p.deinit();
+                    if (m1616) |p| p.deinit();
+                    if (m3216) |p| p.deinit();
+                    if (mbf16) |p| p.deinit();
+                    metal.release(mlib);
+                }
+            }
         }
 
         return eng;
@@ -420,12 +548,16 @@ pub const Engine = struct {
         self.p_rope.deinit();
         self.p_qassmax.deinit();
         self.p_sdpa.deinit();
+        self.p_sdpa_flash_f32_d16.deinit();
         self.p_sdpa_flash_f32_d32.deinit();
         self.p_sdpa_flash_f32_d64.deinit();
         self.p_sdpa_flash_f32_d128.deinit();
+        self.p_sdpa_flash_f16_d16.deinit();
         self.p_sdpa_flash_f16_d32.deinit();
         self.p_sdpa_flash_f16_d64.deinit();
         self.p_sdpa_flash_f16_d128.deinit();
+        self.p_split_kv_rope_rmsnorm.deinit();
+        self.p_q_rope_rmsnorm_scale.deinit();
         self.p_transpose_rce.deinit();
         self.p_slice_kv_heads.deinit();
         self.p_copy_f32.deinit();
@@ -441,6 +573,13 @@ pub const Engine = struct {
         self.p_split_kv.deinit();
         self.p_swiglu_split_mul_f32.deinit();
         self.p_swiglu_split_mul_f16.deinit();
+        self.p_mpp_gemm_f32.deinit();
+        self.p_mpp_gemm_f16.deinit();
+        self.p_mpp_gemm_f16_x16_y32.deinit();
+        self.p_mpp_gemm_f16_x16_y16.deinit();
+        self.p_mpp_gemm_f16_x32_y16.deinit();
+        self.p_mpp_gemm_bf16.deinit();
+        if (self.mpp_lib) |mlib| metal.release(mlib);
         self.dummy_buf.deinit();
         self.pool.destroy();
         self.dev.deinit();
@@ -456,11 +595,29 @@ pub const Engine = struct {
     }
 
     pub fn allocF32(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
-        return self.dev.buffer(count * @sizeOf(f32), diag);
+        const bytes = count * @sizeOf(f32);
+        if (self.profile_enabled) {
+            const t0 = nowUs();
+            const b = try self.dev.buffer(bytes, diag);
+            self.prof.alloc_count += 1;
+            self.prof.alloc_bytes += bytes;
+            self.prof.alloc_wall_us += nowUs() - t0;
+            return b;
+        }
+        return self.dev.buffer(bytes, diag);
     }
 
     pub fn allocF32Uninit(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
-        return self.dev.bufferUninit(count * @sizeOf(f32), diag);
+        const bytes = count * @sizeOf(f32);
+        if (self.profile_enabled) {
+            const t0 = nowUs();
+            const b = try self.dev.bufferUninit(bytes, diag);
+            self.prof.alloc_count += 1;
+            self.prof.alloc_bytes += bytes;
+            self.prof.alloc_wall_us += nowUs() - t0;
+            return b;
+        }
+        return self.dev.bufferUninit(bytes, diag);
     }
 
     /// Load a 1D or ND float tensor as an F32 Metal/CPU buffer.
@@ -597,6 +754,241 @@ pub const Engine = struct {
             defer self.active_pool.pop();
             self.active_pool = .{ .token = null };
             try cb.wait(diag);
+            const g0 = cb.gpuStartTime();
+            const g1 = cb.gpuEndTime();
+            const gus = if (g1 > g0) (g1 - g0) * 1e6 else 0.0;
+            self.last_gpu_us = gus;
+            self.batched_gpu_us += gus;
+        }
+    }
+
+    pub fn resetProfile(self: *Engine) void {
+        self.prof.reset();
+        self.batched_gpu_us = 0.0;
+    }
+
+    fn profileRecord(self: *Engine, cat: ProfCat, a: usize, b: usize, c: usize, d: usize, diag: *metal.Diag) !void {
+        if (!self.profile_enabled or self.dev.is_cpu) return;
+        const t0 = nowUs();
+        try self.sync(diag);
+        const wus = nowUs() - t0;
+        self.prof.record(cat, self.last_gpu_us, wus, a, b, c, d);
+    }
+
+    pub fn printProfile(self: *const Engine) void {
+        const p = &self.prof;
+        var total_gpu: f64 = 0.0;
+        var total_wall: f64 = 0.0;
+        var total_cnt: usize = 0;
+        for (0..Profiler.N_CATS) |i| {
+            total_gpu += p.gpu_us[i];
+            total_wall += p.wall_us[i];
+            total_cnt += p.counts[i];
+        }
+        std.debug.print("\n--- Metal Profile ({d} dispatches, GPU={d:.2}ms, sync_wall={d:.2}ms, alloc={d} bufs / {d:.2}MB / {d:.2}ms) ---\n", .{
+            total_cnt,
+            total_gpu * 1e-3,
+            total_wall * 1e-3,
+            p.alloc_count,
+            @as(f64, @floatFromInt(p.alloc_bytes)) / (1024.0 * 1024.0),
+            p.alloc_wall_us * 1e-3,
+        });
+        var order: [Profiler.N_CATS]usize = undefined;
+        for (0..Profiler.N_CATS) |i| order[i] = i;
+        var i: usize = 1;
+        while (i < Profiler.N_CATS) : (i += 1) {
+            const key = order[i];
+            var j = i;
+            while (j > 0 and p.gpu_us[order[j - 1]] < p.gpu_us[key]) : (j -= 1) order[j] = order[j - 1];
+            order[j] = key;
+        }
+        for (order) |ci| {
+            if (p.counts[ci] == 0) continue;
+            const cat: ProfCat = @fromBackingInt(@intCast(ci));
+            const pct = if (total_gpu > 0.0) p.gpu_us[ci] * 100.0 / total_gpu else 0.0;
+            std.debug.print("  {s:15} n={d:4}  gpu={d:7.2}ms ({d:5.1}%)  avg={d:6.1}us  wall={d:7.2}ms\n", .{
+                @tagName(cat),
+                p.counts[ci],
+                p.gpu_us[ci] * 1e-3,
+                pct,
+                p.gpu_us[ci] / @as(f64, @floatFromInt(p.counts[ci])),
+                p.wall_us[ci] * 1e-3,
+            });
+        }
+        var sorder: [Profiler.MAX_SHAPES]usize = undefined;
+        for (0..p.n_shapes) |k| sorder[k] = k;
+        i = 1;
+        while (i < p.n_shapes) : (i += 1) {
+            const key = sorder[i];
+            var j = i;
+            while (j > 0 and p.shapes[sorder[j - 1]].gpu_us < p.shapes[key].gpu_us) : (j -= 1) sorder[j] = sorder[j - 1];
+            sorder[j] = key;
+        }
+        const top_n = @min(p.n_shapes, 12);
+        if (top_n > 0) {
+            std.debug.print("  Top {d} shapes by GPU time:\n", .{top_n});
+            for (sorder[0..top_n]) |si| {
+                const s = p.shapes[si];
+                std.debug.print("    {s:15} ({d:5},{d:5},{d:5},{d:5}) n={d:3}  gpu={d:7.2}ms  avg={d:6.1}us\n", .{
+                    @tagName(s.cat),
+                    s.a,
+                    s.b,
+                    s.c,
+                    s.d,
+                    s.count,
+                    s.gpu_us * 1e-3,
+                    s.gpu_us / @as(f64, @floatFromInt(s.count)),
+                });
+            }
+        }
+    }
+
+    pub fn benchKernels(self: *Engine, diag: *metal.Diag) !void {
+        if (self.dev.is_cpu) {
+            std.debug.print("bench-kernels requires Metal GPU\n", .{});
+            return;
+        }
+        const prev_prof = self.profile_enabled;
+        self.profile_enabled = false;
+        defer self.profile_enabled = prev_prof;
+
+        std.debug.print("=== ztab Metal Kernel Microbenchmark ({s}, mpp={}) ===\n", .{ self.dev.name(), self.has_mpp });
+        const gemm_shapes = [_][3]usize{
+            .{ 15360, 256, 128 },
+            .{ 640, 1024, 1024 },
+            .{ 512, 128, 1024 },
+            .{ 640, 2048, 1024 },
+            .{ 640, 4096, 1024 },
+        };
+        const iters: usize = 50;
+        const warmup: usize = 5;
+
+        for (gemm_shapes) |sh| {
+            const M = sh[0];
+            const N = sh[1];
+            const K = sh[2];
+            const flops = 2.0 * @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K));
+
+            const x32 = try self.dev.bufferUninit(M * K * @sizeOf(f32), diag);
+            defer x32.deinit();
+            const x16 = try self.dev.bufferUninit(M * K * @sizeOf(u16), diag);
+            defer x16.deinit();
+            const y32 = try self.dev.bufferUninit(M * N * @sizeOf(f32), diag);
+            defer y32.deinit();
+            const y16 = try self.dev.bufferUninit(M * N * @sizeOf(u16), diag);
+            defer y16.deinit();
+            const bias = try self.dev.buffer(N * @sizeOf(f32), diag);
+            defer bias.deinit();
+            const w32 = try self.dev.bufferUninit(N * K * @sizeOf(f32), diag);
+            defer w32.deinit();
+            const w16 = try self.dev.bufferUninit(N * K * @sizeOf(u16), diag);
+            defer w16.deinit();
+            const wbf16 = try self.dev.bufferUninit(N * K * @sizeOf(u16), diag);
+            defer wbf16.deinit();
+            const n_groups = (K + 31) / 32;
+            const wq8 = try self.dev.bufferUninit(N * n_groups * 32, diag);
+            defer wq8.deinit();
+            const ws = try self.dev.bufferUninit(N * n_groups * @sizeOf(f32), diag);
+            defer ws.deinit();
+            @memset(x32.bytes(), 0);
+            @memset(x16.bytes(), 0);
+            @memset(w32.bytes(), 0);
+            @memset(w16.bytes(), 0);
+            @memset(wbf16.bytes(), 0);
+            @memset(wq8.bytes(), 0);
+            @memset(ws.bytes(), 0);
+
+            const Case = struct {
+                label: []const u8,
+                x: metal.Buffer,
+                xf16: bool,
+                w: Weight,
+                b: ?metal.Buffer,
+                y: metal.Buffer,
+                yf16: bool,
+                gelu: bool,
+            };
+            const cases = [_]Case{
+                .{ .label = "f32  nobias ", .x = x32, .xf16 = false, .w = .{ .buf = w32, .dtype = .f32, .rows = N, .cols = K }, .b = null, .y = y32, .yf16 = false, .gelu = false },
+                .{ .label = "f32  bias   ", .x = x32, .xf16 = false, .w = .{ .buf = w32, .dtype = .f32, .rows = N, .cols = K }, .b = bias, .y = y32, .yf16 = false, .gelu = false },
+                .{ .label = "f16  x32y32 ", .x = x32, .xf16 = false, .w = .{ .buf = w16, .dtype = .f16, .rows = N, .cols = K }, .b = null, .y = y32, .yf16 = false, .gelu = false },
+                .{ .label = "f16  x32y32b", .x = x32, .xf16 = false, .w = .{ .buf = w16, .dtype = .f16, .rows = N, .cols = K }, .b = bias, .y = y32, .yf16 = false, .gelu = false },
+                .{ .label = "f16  x16y16 ", .x = x16, .xf16 = true, .w = .{ .buf = w16, .dtype = .f16, .rows = N, .cols = K }, .b = null, .y = y16, .yf16 = true, .gelu = false },
+                .{ .label = "f16  x16y16g", .x = x16, .xf16 = true, .w = .{ .buf = w16, .dtype = .f16, .rows = N, .cols = K }, .b = bias, .y = y16, .yf16 = true, .gelu = true },
+                .{ .label = "bf16 nobias ", .x = x32, .xf16 = false, .w = .{ .buf = wbf16, .dtype = .bf16, .rows = N, .cols = K }, .b = null, .y = y32, .yf16 = false, .gelu = false },
+                .{ .label = "q8   nobias ", .x = x32, .xf16 = false, .w = .{ .buf = wq8, .scales = ws, .dtype = .q8, .rows = N, .cols = K, .n_groups = n_groups }, .b = null, .y = y32, .yf16 = false, .gelu = false },
+            };
+            for (cases) |c| {
+                for (0..warmup) |_| try self.gemmAmp(c.x, c.xf16, c.w, c.b, c.y, c.yf16, M, false, c.gelu, diag);
+                try self.sync(diag);
+                for (0..iters) |_| try self.gemmAmp(c.x, c.xf16, c.w, c.b, c.y, c.yf16, M, false, c.gelu, diag);
+                try self.sync(diag);
+                const us = self.last_gpu_us / @as(f64, @floatFromInt(iters));
+                const tflops = if (us > 0.0) flops / (us * 1e6) else 0.0;
+                std.debug.print("  GEMM {s} [{d:5}x{d:4}]x[{d:4}x{d:4}]^T : {d:7.1} us  ({d:5.2} TFLOP/s)\n", .{ c.label, M, K, N, K, us, tflops });
+            }
+        }
+
+        const sdpa_shapes = [_][5]usize{
+            .{ 640, 4, 24, 24, 32 },
+            .{ 20, 4, 640, 128, 32 },
+            .{ 1, 8, 640, 512, 64 },
+            .{ 1, 16, 640, 512, 64 },
+            .{ 1, 8, 640, 512, 128 },
+        };
+        for (sdpa_shapes) |sh| {
+            const B = sh[0];
+            const H = sh[1];
+            const Lq = sh[2];
+            const Lk = sh[3];
+            const D = sh[4];
+            const q = try self.dev.buffer(B * Lq * H * D * @sizeOf(f32), diag);
+            defer q.deinit();
+            const k = try self.dev.buffer(B * Lk * H * D * @sizeOf(f32), diag);
+            defer k.deinit();
+            const v = try self.dev.buffer(B * Lk * H * D * @sizeOf(f32), diag);
+            defer v.deinit();
+            const o = try self.dev.bufferUninit(B * Lq * H * D * @sizeOf(f32), diag);
+            defer o.deinit();
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+            const saved_prec = self.precision;
+            defer self.precision = saved_prec;
+            for ([_]WeightDType{ .f32, .f16 }) |prec| {
+                self.precision = prec;
+                for (0..warmup) |_| try self.sdpaBatched(q, k, v, o, B, Lq, Lk, H, H, D, scale, 0, diag);
+                try self.sync(diag);
+                for (0..iters) |_| try self.sdpaBatched(q, k, v, o, B, Lq, Lk, H, H, D, scale, 0, diag);
+                try self.sync(diag);
+                const us = self.last_gpu_us / @as(f64, @floatFromInt(iters));
+                std.debug.print("  SDPA flash_{s:3} B={d:3} H={d:2} Lq={d:3} Lk={d:3} D={d:3}: {d:7.1} us\n", .{ @tagName(prec), B, H, Lq, Lk, D, us });
+            }
+            if (B == 640 and Lq == 24) {
+                for (0..warmup) |_| {
+                    const enc = try self.ensureEncoder(diag);
+                    enc.setPipeline(self.p_sdpa);
+                    enc.setBuffer(q, 0, 0);
+                    enc.setBuffer(k, 0, 1);
+                    enc.setBuffer(v, 0, 2);
+                    enc.setBuffer(o, 0, 3);
+                    enc.setValue(SdpaParams{ .B = @intCast(B), .Lq = @intCast(Lq), .Lk = @intCast(Lk), .Hq = @intCast(H), .Hkv = @intCast(H), .D = @intCast(D), .scale = scale, .k_limit = 0 }, 4);
+                    enc.dispatchGroups(.{ .width = Lq, .height = H, .depth = B }, .{ .width = 32, .height = 1, .depth = 1 });
+                }
+                try self.sync(diag);
+                for (0..iters) |_| {
+                    const enc = try self.ensureEncoder(diag);
+                    enc.setPipeline(self.p_sdpa);
+                    enc.setBuffer(q, 0, 0);
+                    enc.setBuffer(k, 0, 1);
+                    enc.setBuffer(v, 0, 2);
+                    enc.setBuffer(o, 0, 3);
+                    enc.setValue(SdpaParams{ .B = @intCast(B), .Lq = @intCast(Lq), .Lk = @intCast(Lk), .Hq = @intCast(H), .Hkv = @intCast(H), .D = @intCast(D), .scale = scale, .k_limit = 0 }, 4);
+                    enc.dispatchGroups(.{ .width = Lq, .height = H, .depth = B }, .{ .width = 32, .height = 1, .depth = 1 });
+                }
+                try self.sync(diag);
+                const us = self.last_gpu_us / @as(f64, @floatFromInt(iters));
+                std.debug.print("  SDPA batched   B={d:3} H={d:2} Lq={d:3} Lk={d:3} D={d:3}: {d:7.1} us\n", .{ B, H, Lq, Lk, D, us });
+            }
         }
     }
 
@@ -629,6 +1021,14 @@ pub const Engine = struct {
 
     pub fn allocActUninit(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
         const bytes = if (self.useActF16()) count * @sizeOf(u16) else count * @sizeOf(f32);
+        if (self.profile_enabled) {
+            const t0 = nowUs();
+            const b = try self.dev.bufferUninit(bytes, diag);
+            self.prof.alloc_count += 1;
+            self.prof.alloc_bytes += bytes;
+            self.prof.alloc_wall_us += nowUs() - t0;
+            return b;
+        }
         return self.dev.bufferUninit(bytes, diag);
     }
 
@@ -680,12 +1080,20 @@ pub const Engine = struct {
                 .K = @intCast(K),
                 .has_bias = has_bias,
             };
-            const pipe = if (w.dtype == .f16)
-                if (x_f16 and y_f16) self.p_gemm_f16_x16_y16 else if (x_f16) self.p_gemm_f16_x16_y32 else if (y_f16) self.p_gemm_f16_x32_y16 else self.p_gemm_f16
-            else if (w.dtype == .bf16)
-                self.p_gemm_bf16
+            const pipe = if (self.has_mpp)
+                (if (w.dtype == .f16)
+                    if (x_f16 and y_f16) self.p_mpp_gemm_f16_x16_y16 else if (x_f16) self.p_mpp_gemm_f16_x16_y32 else if (y_f16) self.p_mpp_gemm_f16_x32_y16 else self.p_mpp_gemm_f16
+                else if (w.dtype == .bf16)
+                    self.p_mpp_gemm_bf16
+                else
+                    self.p_mpp_gemm_f32)
             else
-                self.p_gemm_f32;
+                (if (w.dtype == .f16)
+                    if (x_f16 and y_f16) self.p_gemm_f16_x16_y16 else if (x_f16) self.p_gemm_f16_x16_y32 else if (y_f16) self.p_gemm_f16_x32_y16 else self.p_gemm_f16
+                else if (w.dtype == .bf16)
+                    self.p_gemm_bf16
+                else
+                    self.p_gemm_f32);
             enc.setPipeline(pipe);
             enc.setBuffer(x, 0, 0);
             enc.setBuffer(w.buf, 0, 1);
@@ -693,10 +1101,19 @@ pub const Engine = struct {
             enc.setBuffer(y, 0, 3);
             enc.setValue(params, 4);
         }
+        const tile_n: usize = if (self.has_mpp and w.dtype != .q8) 32 else 64;
         enc.dispatchGroups(
-            .{ .width = (N + 63) / 64, .height = (M + 63) / 64, .depth = 1 },
+            .{ .width = (N + tile_n - 1) / tile_n, .height = (M + 63) / 64, .depth = 1 },
             .{ .width = 128, .height = 1, .depth = 1 },
         );
+        const cat: ProfCat = switch (w.dtype) {
+            .f32 => .gemm_f32,
+            .f16 => .gemm_f16,
+            .bf16 => .gemm_bf16,
+            .q8 => .gemm_q8,
+        };
+        const flags: usize = has_bias | (@as(usize, if (x_f16) 8 else 0)) | (@as(usize, if (y_f16) 16 else 0));
+        try self.profileRecord(cat, M, N, K, flags, diag);
     }
 
     pub fn gemmEx(
@@ -861,6 +1278,7 @@ pub const Engine = struct {
             enc.setValue(params, 4);
         }
         enc.dispatchGroups(.{ .width = rows }, .{ .width = if (use_warp) 32 else 128 });
+        try self.profileRecord(if (delta != null) .add_norm else .norm, rows, dim, if (out_f16) 16 else 32, 0, diag);
     }
 
     pub fn rmsNorm(
@@ -985,6 +1403,7 @@ pub const Engine = struct {
             enc.setValue(params, 3);
         }
         enc.dispatchGroups(.{ .width = rows }, .{ .width = if (use_warp) 32 else 128 });
+        try self.profileRecord(if (delta != null) .add_norm else .norm, rows, dim, if (out_f16) 16 else 32, 1, diag);
     }
 
     pub fn geluInplace(self: *Engine, x: metal.Buffer, n: usize, diag: *metal.Diag) !void {
@@ -1004,6 +1423,7 @@ pub const Engine = struct {
         enc.setBuffer(x, 0, 0);
         enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 1);
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+        try self.profileRecord(.elem, n, 0, 0, 0, diag);
     }
 
     pub fn siluInplace(self: *Engine, x: metal.Buffer, n: usize, diag: *metal.Diag) !void {
@@ -1018,6 +1438,7 @@ pub const Engine = struct {
         enc.setBuffer(x, 0, 0);
         enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 1);
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+        try self.profileRecord(.elem, n, 0, 0, 1, diag);
     }
 
     pub fn addScaled(self: *Engine, y: metal.Buffer, x: metal.Buffer, n: usize, alpha: f32, diag: *metal.Diag) !void {
@@ -1034,6 +1455,7 @@ pub const Engine = struct {
         enc.setBuffer(x, 0, 1);
         enc.setValue(ElemParams{ .n = @intCast(n), .alpha = alpha }, 2);
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+        try self.profileRecord(.elem, n, 0, 0, 2, diag);
     }
 
     pub fn swigluMul(self: *Engine, gate: metal.Buffer, val: metal.Buffer, out: metal.Buffer, n: usize, diag: *metal.Diag) !void {
@@ -1060,6 +1482,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 2);
         enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 3);
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+        try self.profileRecord(.elem, n, 0, 0, 3, diag);
     }
 
     pub fn rope1d(self: *Engine, x: metal.Buffer, B: usize, L: usize, H: usize, D: usize, base: f32, interleaved: bool, diag: *metal.Diag) !void {
@@ -1110,6 +1533,7 @@ pub const Engine = struct {
             .interleaved = if (interleaved) 1 else 0,
         }, 1);
         enc.dispatchThreads(.{ .width = D / 2, .height = H, .depth = B * L }, .{ .width = @min(D / 2, 32), .height = 1, .depth = 1 });
+        try self.profileRecord(.rope, B, L, H, D, diag);
     }
 
     pub fn qassmaxApply(self: *Engine, q: metal.Buffer, base_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, diag: *metal.Diag) !void {
@@ -1144,6 +1568,7 @@ pub const Engine = struct {
         enc.setBuffer(q_mod orelse self.dummy_buf, 0, 2);
         enc.setValue(QassmaxParams{ .BL = @intCast(BL), .H = @intCast(H), .D = @intCast(D), .has_qmod = mode }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.qassmax, BL, H, D, mode, diag);
     }
 
     /// Batched SDPA: Q[B, Lq, Hq, D], K[B, Lk, Hkv, D], V[B, Lk, Hkv, D] -> O[B, Lq, Hq, D]
@@ -1249,6 +1674,7 @@ pub const Engine = struct {
         const k_end = if (k_limit > 0 and k_limit < Lk) k_limit else Lk;
         const enc = try self.ensureEncoder(diag);
         const flash_pipe: ?metal.Pipeline = if (Lq >= 16 and k_end >= 16) switch (D) {
+            16 => if (self.precision == .f32) self.p_sdpa_flash_f32_d16 else self.p_sdpa_flash_f16_d16,
             32 => if (self.precision == .f32) self.p_sdpa_flash_f32_d32 else self.p_sdpa_flash_f16_d32,
             64 => if (self.precision == .f32) self.p_sdpa_flash_f32_d64 else self.p_sdpa_flash_f16_d64,
             128 => if (self.precision == .f32) self.p_sdpa_flash_f32_d128 else self.p_sdpa_flash_f16_d128,
@@ -1271,6 +1697,7 @@ pub const Engine = struct {
                 .k_limit = @intCast(k_limit),
             }, 4);
             enc.dispatchGroups(.{ .width = (Lq + 31) / 32, .height = Hq, .depth = B }, .{ .width = 128, .height = 1, .depth = 1 });
+            try self.profileRecord(if (self.precision == .f32) .sdpa_flash_f32 else .sdpa_flash_f16, B, Lq, k_end, Hq * 1000 + D, diag);
             return;
         }
         enc.setPipeline(self.p_sdpa);
@@ -1289,6 +1716,7 @@ pub const Engine = struct {
             .k_limit = @intCast(k_limit),
         }, 4);
         enc.dispatchGroups(.{ .width = Lq, .height = Hq, .depth = B }, .{ .width = 32, .height = 1, .depth = 1 });
+        try self.profileRecord(.sdpa_batched, B, Lq, k_end, Hq * 1000 + D, diag);
     }
 
     /// Zero-sync transpose [R, C, E] -> [C, R, E] (also works as [C, R, E] -> [R, C, E] by swapping R and C).
@@ -1319,6 +1747,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(TransposeParams{ .R = @intCast(R), .C = @intCast(C), .E = @intCast(E) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, R, C, E, 0, diag);
     }
 
     /// Zero-sync slice of leading `out_width` floats from each row of stride `in_stride`.
@@ -1339,6 +1768,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(SliceHeadsParams{ .rows = @intCast(rows), .in_stride = @intCast(in_stride), .out_width = @intCast(out_width) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, rows, in_stride, out_width, 1, diag);
     }
 
     pub fn copyF32(self: *Engine, src: metal.Buffer, dst: metal.Buffer, n: usize, diag: *metal.Diag) !void {
@@ -1353,6 +1783,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(ElemParams{ .n = @intCast(n), .alpha = 0 }, 2);
         enc.dispatchThreads(.{ .width = n }, .{ .width = 256 });
+        try self.profileRecord(.layout, n, 0, 0, 2, diag);
     }
 
     pub fn broadcastRows(self: *Engine, src: metal.Buffer, dst: metal.Buffer, B: usize, M: usize, D: usize, diag: *metal.Diag) !void {
@@ -1370,6 +1801,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(BroadcastParams{ .B = @intCast(B), .M = @intCast(M), .D = @intCast(D) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, M, D, 3, diag);
     }
 
     pub fn slice3dPrefix(self: *Engine, src: metal.Buffer, dst: metal.Buffer, B: usize, L_src: usize, L_dst: usize, D: usize, diag: *metal.Diag) !void {
@@ -1389,6 +1821,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 1);
         enc.setValue(Slice3dParams{ .B = @intCast(B), .L_src = @intCast(L_src), .L_dst = @intCast(L_dst), .D = @intCast(D) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, L_src, L_dst, D, diag);
     }
 
     pub fn concat3dTokens(self: *Engine, a: metal.Buffer, b: metal.Buffer, dst: metal.Buffer, B: usize, La: usize, Lb: usize, D: usize, diag: *metal.Diag) !void {
@@ -1412,6 +1845,7 @@ pub const Engine = struct {
         enc.setBuffer(dst, 0, 2);
         enc.setValue(Concat3dParams{ .B = @intCast(B), .La = @intCast(La), .Lb = @intCast(Lb), .D = @intCast(D) }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, La, Lb, D, diag);
     }
 
     pub fn split3dTokens(self: *Engine, src: metal.Buffer, a: metal.Buffer, b: metal.Buffer, B: usize, La: usize, Lb: usize, D: usize, diag: *metal.Diag) !void {
@@ -1435,6 +1869,7 @@ pub const Engine = struct {
         enc.setBuffer(b, 0, 2);
         enc.setValue(Concat3dParams{ .B = @intCast(B), .La = @intCast(La), .Lb = @intCast(Lb), .D = @intCast(D) }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, B, La, Lb, D, diag);
     }
 
     pub fn extractKumoCol(self: *Engine, buf: metal.Buffer, col: metal.Buffer, kv_tr: metal.Buffer, R: usize, C: usize, K: usize, n_train: usize, D: usize, diag: *metal.Diag) !void {
@@ -1464,6 +1899,7 @@ pub const Engine = struct {
         enc.setBuffer(kv_tr, 0, 2);
         enc.setValue(KumoColParams{ .R = @intCast(R), .C = @intCast(C), .K = @intCast(K), .n_train = @intCast(n_train), .D = @intCast(D) }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, R, C, K, D, diag);
     }
 
     pub fn scatterKumoCol(self: *Engine, col: metal.Buffer, buf: metal.Buffer, R: usize, C: usize, K: usize, D: usize, diag: *metal.Diag) !void {
@@ -1488,6 +1924,7 @@ pub const Engine = struct {
         enc.setBuffer(buf, 0, 1);
         enc.setValue(KumoColParams{ .R = @intCast(R), .C = @intCast(C), .K = @intCast(K), .n_train = 0, .D = @intCast(D) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.layout, R, C, K, D, diag);
     }
 
     pub fn causiloEmbPost(
@@ -1538,6 +1975,7 @@ pub const Engine = struct {
             .n_train = @intCast(n_train),
         }, 4);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.other, R, C, W, n_train, diag);
     }
 
     pub fn splitQkv(self: *Engine, qkv: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, M: usize, D: usize, diag: *metal.Diag) !void {
@@ -1564,6 +2002,111 @@ pub const Engine = struct {
         enc.setBuffer(v, 0, 3);
         enc.setValue(SplitQkvParams{ .M = @intCast(M), .D = @intCast(D) }, 4);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.split_qkv, M, D, 0, 0, diag);
+    }
+
+    const QkPostParams = extern struct {
+        B: u32,
+        L: u32,
+        H: u32,
+        D: u32,
+        rope_base: f32,
+        eps: f32,
+        log_k: f32,
+        flags: u32,
+    };
+
+    pub fn splitKvRopeRmsNorm(
+        self: *Engine,
+        kv_in: metal.Buffer,
+        k_out: metal.Buffer,
+        v_out: metal.Buffer,
+        B: usize,
+        L: usize,
+        H: usize,
+        D: usize,
+        use_rope: bool,
+        rope_base: f32,
+        has_norm: bool,
+        eps: f32,
+        clamp_eps: bool,
+        diag: *metal.Diag,
+    ) !void {
+        const BL = B * L;
+        if (BL == 0) return;
+        if (self.dev.is_cpu) {
+            try self.splitKv(kv_in, k_out, v_out, BL, H * D, diag);
+            if (use_rope) try self.rope1d(k_out, B, L, H, D, rope_base, false, diag);
+            if (has_norm) try self.rmsNormClamp(k_out, null, k_out, BL * H, D, eps, clamp_eps, diag);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        const flags: u32 = (@as(u32, if (use_rope) 1 else 0)) |
+            (@as(u32, if (has_norm) 2 else 0)) |
+            (@as(u32, if (clamp_eps) 4 else 0));
+        enc.setPipeline(self.p_split_kv_rope_rmsnorm);
+        enc.setBuffer(kv_in, 0, 0);
+        enc.setBuffer(k_out, 0, 1);
+        enc.setBuffer(v_out, 0, 2);
+        enc.setValue(QkPostParams{
+            .B = @intCast(B),
+            .L = @intCast(L),
+            .H = @intCast(H),
+            .D = @intCast(D),
+            .rope_base = rope_base,
+            .eps = eps,
+            .log_k = 0.0,
+            .flags = flags,
+        }, 3);
+        enc.dispatchGroups(.{ .width = H, .height = BL, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        try self.profileRecord(.split_kv, BL, H, D, flags, diag);
+    }
+
+    pub fn qRopeRmsNormScale(
+        self: *Engine,
+        q: metal.Buffer,
+        head_scale: ?metal.Buffer,
+        B: usize,
+        L: usize,
+        H: usize,
+        D: usize,
+        use_rope: bool,
+        rope_base: f32,
+        has_norm: bool,
+        eps: f32,
+        clamp_eps: bool,
+        key_len_for_scale: usize,
+        diag: *metal.Diag,
+    ) !void {
+        const BL = B * L;
+        if (BL == 0) return;
+        if (self.dev.is_cpu) {
+            if (use_rope) try self.rope1d(q, B, L, H, D, rope_base, false, diag);
+            if (has_norm) try self.rmsNormClamp(q, null, q, BL * H, D, eps, clamp_eps, diag);
+            if (head_scale) |hs| try self.logScaleApply(q, hs, null, BL, H, D, key_len_for_scale, diag);
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        const log_k: f32 = if (head_scale != null) @log(@as(f32, @floatFromInt(@max(key_len_for_scale, 1)))) else 1.0;
+        const flags: u32 = (@as(u32, if (use_rope) 1 else 0)) |
+            (@as(u32, if (has_norm) 2 else 0)) |
+            (@as(u32, if (clamp_eps) 4 else 0)) |
+            (@as(u32, if (head_scale != null) 8 else 0));
+        enc.setPipeline(self.p_q_rope_rmsnorm_scale);
+        enc.setBuffer(q, 0, 0);
+        enc.setBuffer(head_scale orelse self.dummy_buf, 0, 1);
+        enc.setValue(QkPostParams{
+            .B = @intCast(B),
+            .L = @intCast(L),
+            .H = @intCast(H),
+            .D = @intCast(D),
+            .rope_base = rope_base,
+            .eps = eps,
+            .log_k = log_k,
+            .flags = flags,
+        }, 2);
+        enc.dispatchGroups(.{ .width = H, .height = BL, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        try self.profileRecord(.log_scale, BL, H, D, flags, diag);
     }
 
     pub fn splitKv(self: *Engine, kv: metal.Buffer, k: metal.Buffer, v: metal.Buffer, M: usize, D: usize, diag: *metal.Diag) !void {
@@ -1587,6 +2130,7 @@ pub const Engine = struct {
         enc.setBuffer(v, 0, 2);
         enc.setValue(SplitQkvParams{ .M = @intCast(M), .D = @intCast(D) }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.split_kv, M, D, 0, 0, diag);
     }
 
     pub fn swigluSplitMulAct(self: *Engine, gv: metal.Buffer, out: metal.Buffer, rows: usize, d_ff: usize, diag: *metal.Diag) !void {
@@ -1611,6 +2155,7 @@ pub const Engine = struct {
         enc.setBuffer(out, 0, 1);
         enc.setValue(SwigluSplitParams{ .rows = @intCast(rows), .d_ff = @intCast(d_ff) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.swiglu_split, rows, d_ff, if (self.useActF16()) 16 else 32, 0, diag);
     }
 
     pub fn logScaleApply(self: *Engine, q: metal.Buffer, head_scale: metal.Buffer, q_mod: ?metal.Buffer, BL: usize, H: usize, D: usize, key_len: usize, diag: *metal.Diag) !void {
@@ -1637,6 +2182,7 @@ pub const Engine = struct {
         enc.setBuffer(q_mod orelse self.dummy_buf, 0, 2);
         enc.setValue(LogScaleParams{ .BL = @intCast(BL), .H = @intCast(H), .D = @intCast(D), .log_k = log_k, .has_gate = if (q_mod != null) 1 else 0 }, 3);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+        try self.profileRecord(.log_scale, BL, H, D, key_len, diag);
     }
 
     // ------------------------------------------------------------------------
@@ -2477,4 +3023,118 @@ test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
     try gpu.swigluSplitMulAct(swh_g, swo_g, sqM, sqD, &diag);
     try gpu.sync(&diag);
     for (0..sqM * sqD) |i| try std.testing.expect(@abs(swo_c.slice(f32)[i] - swo_g.slice(f32)[i]) < 1e-5);
+
+    // Phase 4: SDPA FlashAttention-2 D=16 & D=128 (f32 & f16, register-only rescale)
+    for ([_]usize{ 16, 128 }) |hd| {
+        const sB: usize = 2;
+        const sH: usize = 2;
+        const sLq: usize = 37;
+        const sLk: usize = 69;
+        const nq_tot = sB * sLq * sH * hd;
+        const nk_tot = sB * sLk * sH * hd;
+        const p4_qc = try cpu.allocF32(nq_tot, &diag);
+        defer p4_qc.deinit();
+        const p4_kc = try cpu.allocF32(nk_tot, &diag);
+        defer p4_kc.deinit();
+        const p4_vc = try cpu.allocF32(nk_tot, &diag);
+        defer p4_vc.deinit();
+        const p4_oc = try cpu.allocF32(nq_tot, &diag);
+        defer p4_oc.deinit();
+        const p4_qg = try gpu.allocF32(nq_tot, &diag);
+        defer p4_qg.deinit();
+        const p4_kg = try gpu.allocF32(nk_tot, &diag);
+        defer p4_kg.deinit();
+        const p4_vg = try gpu.allocF32(nk_tot, &diag);
+        defer p4_vg.deinit();
+        const p4_og = try gpu.allocF32(nq_tot, &diag);
+        defer p4_og.deinit();
+        const p4_oh = try gpu_f16.allocF32(nq_tot, &diag);
+        defer p4_oh.deinit();
+        const p4_qh = try gpu_f16.allocF32(nq_tot, &diag);
+        defer p4_qh.deinit();
+        const p4_kh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer p4_kh.deinit();
+        const p4_vh = try gpu_f16.allocF32(nk_tot, &diag);
+        defer p4_vh.deinit();
+        for (0..nq_tot) |i| {
+            const val = (rand.float(f32) - 0.5) * 1.5;
+            p4_qc.slice(f32)[i] = val;
+            p4_qg.slice(f32)[i] = val;
+            p4_qh.slice(f32)[i] = val;
+        }
+        for (0..nk_tot) |i| {
+            const kv = (rand.float(f32) - 0.5) * 1.5;
+            const vv = (rand.float(f32) - 0.5) * 1.5;
+            p4_kc.slice(f32)[i] = kv;
+            p4_kg.slice(f32)[i] = kv;
+            p4_kh.slice(f32)[i] = kv;
+            p4_vc.slice(f32)[i] = vv;
+            p4_vg.slice(f32)[i] = vv;
+            p4_vh.slice(f32)[i] = vv;
+        }
+        const sc_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        try cpu.sdpaBatched(p4_qc, p4_kc, p4_vc, p4_oc, sB, sLq, sLk, sH, sH, hd, sc_val, 0, &diag);
+        try gpu.sdpaBatched(p4_qg, p4_kg, p4_vg, p4_og, sB, sLq, sLk, sH, sH, hd, sc_val, 0, &diag);
+        try gpu.sync(&diag);
+        try gpu_f16.sdpaBatched(p4_qh, p4_kh, p4_vh, p4_oh, sB, sLq, sLk, sH, sH, hd, sc_val, 0, &diag);
+        try gpu_f16.sync(&diag);
+        for (0..nq_tot) |i| {
+            try std.testing.expect(@abs(p4_oc.slice(f32)[i] - p4_og.slice(f32)[i]) < 1e-4);
+            try std.testing.expect(@abs(p4_oc.slice(f32)[i] - p4_oh.slice(f32)[i]) < 5e-3);
+        }
+    }
+
+    // Phase 4 Theorem 2: fused splitKvRopeRmsNorm & qRopeRmsNormScale
+    {
+        const t2B: usize = 2;
+        const t2L: usize = 7;
+        const t2H: usize = 3;
+        const t2D: usize = 64;
+        const t2BL = t2B * t2L;
+        const fkv_c = try cpu.allocF32(t2BL * 2 * t2H * t2D, &diag);
+        defer fkv_c.deinit();
+        const fkv_g = try gpu.allocF32(t2BL * 2 * t2H * t2D, &diag);
+        defer fkv_g.deinit();
+        const fk_c = try cpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fk_c.deinit();
+        const fv_c = try cpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fv_c.deinit();
+        const fk_g = try gpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fk_g.deinit();
+        const fv_g = try gpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fv_g.deinit();
+        const fq_c = try cpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fq_c.deinit();
+        const fq_g = try gpu.allocF32(t2BL * t2H * t2D, &diag);
+        defer fq_g.deinit();
+        const fhs_c = try cpu.allocF32(t2H, &diag);
+        defer fhs_c.deinit();
+        const fhs_g = try gpu.allocF32(t2H, &diag);
+        defer fhs_g.deinit();
+        for (0..t2BL * 2 * t2H * t2D) |i| {
+            const v = (rand.float(f32) - 0.5) * 2.0;
+            fkv_c.slice(f32)[i] = v;
+            fkv_g.slice(f32)[i] = v;
+        }
+        for (0..t2BL * t2H * t2D) |i| {
+            const v = (rand.float(f32) - 0.5) * 2.0;
+            fq_c.slice(f32)[i] = v;
+            fq_g.slice(f32)[i] = v;
+        }
+        for (0..t2H) |i| {
+            const v = 0.5 + rand.float(f32);
+            fhs_c.slice(f32)[i] = v;
+            fhs_g.slice(f32)[i] = v;
+        }
+        try cpu.splitKvRopeRmsNorm(fkv_c, fk_c, fv_c, t2B, t2L, t2H, t2D, true, 10000.0, true, 1e-6, false, &diag);
+        try gpu.splitKvRopeRmsNorm(fkv_g, fk_g, fv_g, t2B, t2L, t2H, t2D, true, 10000.0, true, 1e-6, false, &diag);
+        try cpu.qRopeRmsNormScale(fq_c, fhs_c, t2B, t2L, t2H, t2D, true, 10000.0, true, 1e-6, false, 128, &diag);
+        try gpu.qRopeRmsNormScale(fq_g, fhs_g, t2B, t2L, t2H, t2D, true, 10000.0, true, 1e-6, false, 128, &diag);
+        try gpu.sync(&diag);
+        for (0..t2BL * t2H * t2D) |i| {
+            try std.testing.expect(@abs(fk_c.slice(f32)[i] - fk_g.slice(f32)[i]) < 1e-5);
+            try std.testing.expectEqual(fv_c.slice(f32)[i], fv_g.slice(f32)[i]);
+            try std.testing.expect(@abs(fq_c.slice(f32)[i] - fq_g.slice(f32)[i]) < 1e-5);
+        }
+    }
 }

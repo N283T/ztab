@@ -10,3 +10,4 @@ zig-out/
 __pycache__/
 *.pyc
 /tmp/
+formal/.lake/

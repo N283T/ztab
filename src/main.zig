@@ -58,6 +58,9 @@ const CliOpts = struct {
     temperature: f32 = 0.9,
     ensemble: usize = 1,
     seed: u64 = 42,
+    profile: bool = false,
+    bench_kernels: bool = false,
+    no_mpp: bool = false,
     // Prior generator options
     gen_prior: ?[]const u8 = null,
     n_rows: usize = 300,
@@ -94,6 +97,9 @@ fn usage() void {
         \\  --weights <path>          Model .safetensors path (auto-detected under ~/.cache/ztab/)
         \\  --ensemble <K>            Feature-permutation ensemble size (default: 1)
         \\  --seed <N>                Random seed (default: 42)
+        \\  --profile                 Per-kernel Metal GPU timing & allocation breakdown
+        \\  --bench-kernels           Run Metal GEMM/SDPA kernel microbenchmarks and exit
+        \\  --no-mpp                  Disable Metal 4 MPP matmul2d fast path (A/B compare)
         \\
         \\Classic ML options:
         \\  --lgbm-load / --lgbm-save <model.txt>      LightGBM .txt import/export
@@ -164,6 +170,12 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !?CliOpts {
             opts.precision = .q8;
         } else if (std.mem.eql(u8, arg, "--filter")) {
             opts.filter_prior = true;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            opts.profile = true;
+        } else if (std.mem.eql(u8, arg, "--bench-kernels")) {
+            opts.bench_kernels = true;
+        } else if (std.mem.eql(u8, arg, "--no-mpp")) {
+            opts.no_mpp = true;
         } else if (std.mem.eql(u8, arg, "--threads")) {
             opts.threads = try std.fmt.parseInt(usize, try nextVal(args, &idx), 10);
         } else if (std.mem.eql(u8, arg, "--weights")) {
@@ -418,8 +430,15 @@ pub fn main(init: std.process.Init) !void {
     var diag: ztab.metal.Diag = .{};
 
     // ========================================================================
-    // 0. NanoTabICL SCM Synthetic Prior Generator
+    // 0. NanoTabICL SCM Synthetic Prior Generator / Kernel Microbenchmark
     // ========================================================================
+    if (opts.bench_kernels) {
+        var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
+        defer eng.deinit();
+        if (opts.no_mpp) eng.has_mpp = false;
+        try eng.benchKernels(&diag);
+        return;
+    }
     if (opts.gen_prior) |out_path| {
         const t0 = nowMs();
         var ds = try ztab.prior.generateDataset(allocator, .{
@@ -472,13 +491,16 @@ pub fn main(init: std.process.Init) !void {
                 var model = try ztab.tabicl.Model.load(allocator, &eng, wpath, &diag);
                 defer model.deinit();
                 const t1 = nowMs();
+                eng.profile_enabled = opts.profile;
+                eng.resetProfile();
                 const out = model.forwardRaw(&eng, x_all, y_tr, opts.n_train, opts.n_test, opts.n_features, &diag) catch |err| {
                     std.debug.print("TabICL error: {s} (diag: {s})\n", .{ @errorName(err), diag.message() });
                     return err;
                 };
                 const t2 = nowMs();
                 if (opts.raw_out) |ro| try writeF32File(ro, out);
-                std.debug.print("ztab {s} [{s} {s}] load={d}ms forward={d}ms out=[{d},{d}]\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.n_test, model.outDim() });
+                std.debug.print("ztab {s} [{s} {s}] load={d}ms forward={d}ms gpu={d:.2}ms out=[{d},{d}]\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.n_test, model.outDim() });
+                if (opts.profile) eng.printProfile();
             },
             .tabpfn => {
                 var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
@@ -488,6 +510,8 @@ pub fn main(init: std.process.Init) !void {
                 var model = try ztab.tabpfn.Model.load(allocator, &eng, wpath, &diag);
                 defer model.deinit();
                 const t1 = nowMs();
+                eng.profile_enabled = opts.profile;
+                eng.resetProfile();
                 const t_kind: ztab.tabpfn.TaskType = if (opts.task == .classification) .multiclass else .regression;
                 const out = model.forwardRaw(&eng, x_all, y_tr, opts.n_train, opts.n_test, opts.n_features, t_kind, &diag) catch |err| {
                     std.debug.print("TabPFN v3.5 error: {s} (diag: {s})\n", .{ @errorName(err), diag.message() });
@@ -495,7 +519,8 @@ pub fn main(init: std.process.Init) !void {
                 };
                 const t2 = nowMs();
                 if (opts.raw_out) |ro| try writeF32File(ro, out);
-                std.debug.print("ztab tabpfn [{s} {s}] load={d}ms forward={d}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.n_test, model.outDim(t_kind) });
+                std.debug.print("ztab tabpfn [{s} {s}] load={d}ms forward={d}ms gpu={d:.2}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.n_test, model.outDim(t_kind) });
+                if (opts.profile) eng.printProfile();
             },
             .tabpfn_v26 => {
                 var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
@@ -505,13 +530,16 @@ pub fn main(init: std.process.Init) !void {
                 var model = try ztab.tabpfn_v26.Model.load(allocator, &eng, wpath, &diag);
                 defer model.deinit();
                 const t1 = nowMs();
+                eng.profile_enabled = opts.profile;
+                eng.resetProfile();
                 const out = model.forwardRaw(&eng, x_all, y_tr, opts.n_train, opts.n_test, opts.n_features, &diag) catch |err| {
                     std.debug.print("TabPFN v2.6 error: {s} (diag: {s})\n", .{ @errorName(err), diag.message() });
                     return err;
                 };
                 const t2 = nowMs();
                 if (opts.raw_out) |ro| try writeF32File(ro, out);
-                std.debug.print("ztab tabpfn-v2.6 [{s} {s}] load={d}ms forward={d}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.n_test, model.outDim() });
+                std.debug.print("ztab tabpfn-v2.6 [{s} {s}] load={d}ms forward={d}ms gpu={d:.2}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.n_test, model.outDim() });
+                if (opts.profile) eng.printProfile();
             },
             .kumo_small, .kumo_large => {
                 var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
@@ -521,13 +549,16 @@ pub fn main(init: std.process.Init) !void {
                 var model = try ztab.kumo.Model.load(allocator, &eng, wpath, &diag);
                 defer model.deinit();
                 const t1 = nowMs();
+                eng.profile_enabled = opts.profile;
+                eng.resetProfile();
                 const out = model.forwardRaw(&eng, x_all, y_tr, null, opts.n_train, opts.n_test, opts.n_features, &diag) catch |err| {
                     std.debug.print("Kumo error: {s} (diag: {s})\n", .{ @errorName(err), diag.message() });
                     return err;
                 };
                 const t2 = nowMs();
                 if (opts.raw_out) |ro| try writeF32File(ro, out);
-                std.debug.print("ztab {s} [{s} {s}] load={d}ms forward={d}ms out=[{d},{d}]\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.n_test, model.outDim() });
+                std.debug.print("ztab {s} [{s} {s}] load={d}ms forward={d}ms gpu={d:.2}ms out=[{d},{d}]\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.n_test, model.outDim() });
+                if (opts.profile) eng.printProfile();
             },
             .causilo => {
                 var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
@@ -537,13 +568,16 @@ pub fn main(init: std.process.Init) !void {
                 var model = try ztab.causilo.Model.load(allocator, &eng, wpath, &diag);
                 defer model.deinit();
                 const t1 = nowMs();
+                eng.profile_enabled = opts.profile;
+                eng.resetProfile();
                 const out = model.forwardRaw(&eng, x_all, y_tr, opts.n_train, opts.n_test, opts.n_features, &diag) catch |err| {
                     std.debug.print("Causilo error: {s} (diag: {s})\n", .{ @errorName(err), diag.message() });
                     return err;
                 };
                 const t2 = nowMs();
                 if (opts.raw_out) |ro| try writeF32File(ro, out);
-                std.debug.print("ztab causilo [{s} {s}] load={d}ms forward={d}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.n_test, model.outDim() });
+                std.debug.print("ztab causilo [{s} {s}] load={d}ms forward={d}ms gpu={d:.2}ms out=[{d},{d}]\n", .{ eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.n_test, model.outDim() });
+                if (opts.profile) eng.printProfile();
             },
             else => return error.RawModeUnsupported,
         }
@@ -788,6 +822,7 @@ pub fn main(init: std.process.Init) !void {
 
     var eng = try ztab.compute.Engine.init(opts.device, opts.threads, opts.precision, &diag);
     defer eng.deinit();
+    eng.profile_enabled = opts.profile;
     const wpath = opts.weights orelse try defaultWeightsPath(allocator, opts.model, opts.task);
 
     const x_tr_p = try allocator.alloc(f32, n_tr * n_feat);
@@ -892,7 +927,8 @@ pub fn main(init: std.process.Init) !void {
     }
     const inv_k: f32 = 1.0 / @as(f32, @floatFromInt(opts.ensemble));
     for (ens_acc) |*v| v.* *= inv_k;
-    std.debug.print("ztab {s} [{s} {s}] load={d}ms infer={d}ms (ens={d}, {d} train, {d} test, {d} feat)\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, opts.ensemble, n_tr, n_te, n_feat });
+    std.debug.print("ztab {s} [{s} {s}] load={d}ms infer={d}ms gpu={d:.2}ms (ens={d}, {d} train, {d} test, {d} feat)\n", .{ @tagName(opts.model), eng.deviceName(), precLabel(opts.precision), t1 - t0, t2 - t1, eng.batched_gpu_us * 1e-3, opts.ensemble, n_tr, n_te, n_feat });
+    if (opts.profile) eng.printProfile();
 
     if (loaded_te.table.y) |yt| printMetrics(yt, ens_acc, n_te, out_dim, is_clf);
     if (opts.out_csv) |op| try writePredictionsCsv(allocator, op, ens_acc, n_te, out_dim, is_clf);
