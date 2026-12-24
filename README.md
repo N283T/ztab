@@ -1,5 +1,7 @@
 # ztab
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595761.svg)](https://doi.org/10.5281/zenodo.25595761)
+
 Standalone multi-model tabular DataFrame, classic machine learning, and foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with a versioned C-ABI shared library (`libztab.{dylib,so}`) and a `scikit-learn`-compatible Python package (`python/ztab/`).
 
 Compiles into a **`2.4 MB`** native CLI binary (`zig-out/bin/ztab`) and **`2.1 MB`** shared library (`zig-out/lib/libztab.{dylib,so}`) with **zero Python, PyTorch, LightGBM, XGBoost, libomp, Xcode CLI runtime dependencies, and zero external Zig dependencies** (`build.zig.zon` has `.dependencies = .{}`).
