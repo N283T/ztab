@@ -80,8 +80,7 @@ const CrossAttnBlock = struct {
     ln_kv: metal.Buffer,
     ln2: metal.Buffer,
     q_proj: compute.Linear,
-    k_proj: compute.Linear,
-    v_proj: compute.Linear,
+    kv_proj: compute.Linear, // fused [2E, E]
     out_proj: compute.Linear,
     q_norm: metal.Buffer,
     k_norm: metal.Buffer,
@@ -94,8 +93,7 @@ const CrossAttnBlock = struct {
         self.ln_kv.deinit();
         self.ln2.deinit();
         self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.kv_proj.deinit();
         self.out_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
@@ -120,9 +118,9 @@ const DistLayer = struct {
 const AggBlock = struct {
     ln: metal.Buffer,
     ln_mlp: metal.Buffer,
-    q_proj: compute.Linear,
-    k_proj: compute.Linear,
-    v_proj: compute.Linear,
+    qkv_proj: ?compute.Linear = null, // fused [3E, E] for self-attn blocks
+    q_proj: ?compute.Linear = null, // [E, E] for final CLS cross-attn block
+    kv_proj: ?compute.Linear = null, // fused [2E, E] for final CLS cross-attn block
     out_proj: compute.Linear,
     q_norm: metal.Buffer,
     k_norm: metal.Buffer,
@@ -132,9 +130,9 @@ const AggBlock = struct {
     fn deinit(self: AggBlock) void {
         self.ln.deinit();
         self.ln_mlp.deinit();
-        self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        if (self.qkv_proj) |l| l.deinit();
+        if (self.q_proj) |l| l.deinit();
+        if (self.kv_proj) |l| l.deinit();
         self.out_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
@@ -147,8 +145,7 @@ const IclBlock = struct {
     ln: metal.Buffer,
     ln_mlp: metal.Buffer,
     q_proj: compute.Linear,
-    k_proj: compute.Linear,
-    v_proj: compute.Linear,
+    kv_proj: compute.Linear, // fused [2E, E]
     out_proj: compute.Linear,
     q_norm: metal.Buffer,
     k_norm: metal.Buffer,
@@ -160,8 +157,7 @@ const IclBlock = struct {
         self.ln.deinit();
         self.ln_mlp.deinit();
         self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.kv_proj.deinit();
         self.out_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
@@ -349,7 +345,8 @@ pub const Model = struct {
         }
         for (0..cfg.agg_num_blocks) |i| {
             var kb: [160]u8 = undefined;
-            agg_blocks[i] = try loadAggBlock(eng, &store, std.fmt.bufPrint(&kb, "column_aggregator.blocks.{d}", .{i}) catch unreachable, diag);
+            const is_self = (i < cfg.agg_num_blocks - 1);
+            agg_blocks[i] = try loadAggBlock(eng, &store, std.fmt.bufPrint(&kb, "column_aggregator.blocks.{d}", .{i}) catch unreachable, is_self, diag);
             agg_loaded += 1;
         }
 
@@ -618,7 +615,7 @@ pub const Model = struct {
         // ====================================================================
         {
             const num_inds = self.cfg.dist_num_inds;
-            const d_sc = try BlockScratch.init(eng, C, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.dist_num_heads, E * self.cfg.ff_factor, diag);
+            const d_sc = try BlockScratch.init(eng, C, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.dist_num_heads, E * self.cfg.ff_factor, false, diag);
             defer d_sc.deinit();
             d_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
             const ind_buf = try eng.allocF32Uninit(C * num_inds * E, diag);
@@ -661,7 +658,7 @@ pub const Model = struct {
         const icl_x = try eng.allocF32Uninit(T * D_icl, diag);
         defer icl_x.deinit();
         {
-            const a_sc = try BlockScratch.init(eng, T, L_agg, L_agg, 0, E, self.cfg.agg_num_heads, E * self.cfg.ff_factor, diag);
+            const a_sc = try BlockScratch.init(eng, T, L_agg, L_agg, 0, E, self.cfg.agg_num_heads, E * self.cfg.ff_factor, true, diag);
             defer a_sc.deinit();
 
             for (self.agg_blocks[0 .. self.cfg.agg_num_blocks - 1]) |blk| {
@@ -692,7 +689,7 @@ pub const Model = struct {
             const H_icl = self.cfg.icl_num_heads;
             const D_h = D_icl / H_icl;
             const H_kv_test = self.cfg.icl_num_kv_heads_test;
-            const i_sc = try BlockScratch.init(eng, 1, T, n_train, T, D_icl, H_icl, D_icl * self.cfg.ff_factor, diag);
+            const i_sc = try BlockScratch.init(eng, 1, T, n_train, T, D_icl, H_icl, D_icl * self.cfg.ff_factor, false, diag);
             defer i_sc.deinit();
             i_sc.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
             const k_test_kv = try eng.allocF32Uninit(n_train * H_kv_test * D_h, diag);
@@ -1104,35 +1101,38 @@ fn imputeTarget(y: []const f32, task: TaskType, out: []f32) void {
 // ============================================================================
 
 const BlockScratch = struct {
-    q_norm: metal.Buffer,
-    kv_norm: metal.Buffer,
+    q_norm: metal.Buffer, // Act
+    kv_norm: metal.Buffer, // Act
     q: metal.Buffer,
     k: metal.Buffer,
     v: metal.Buffer,
+    qkv_tmp: metal.Buffer,
     attn_out: metal.Buffer,
     proj_out: metal.Buffer,
-    ff_norm: metal.Buffer,
-    ff_hid: metal.Buffer,
+    ff_norm: metal.Buffer, // Act
+    ff_hid: metal.Buffer, // Act
     ss_in: metal.Buffer,
     ss_base_hid: metal.Buffer,
     ss_base_out: metal.Buffer,
     ss_q_hid: metal.Buffer,
     ss_q_out: metal.Buffer,
 
-    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, max_ss_lq: usize, E: usize, nhead: usize, d_ff: usize, diag: *metal.Diag) !BlockScratch {
+    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, max_ss_lq: usize, E: usize, nhead: usize, d_ff: usize, need_qkv3: bool, diag: *metal.Diag) !BlockScratch {
         const q_n = B * max_lq * E;
         const kv_n = B * max_lk * E;
+        const qkv_n = @max(if (need_qkv3) 3 * q_n else 0, 2 * kv_n);
         const ss_n = @max(@as(usize, 1), B * max_ss_lq);
         return .{
-            .q_norm = try eng.allocF32Uninit(q_n, diag),
-            .kv_norm = try eng.allocF32Uninit(kv_n, diag),
+            .q_norm = try eng.allocActUninit(q_n, diag),
+            .kv_norm = try eng.allocActUninit(kv_n, diag),
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
+            .qkv_tmp = try eng.allocF32Uninit(qkv_n, diag),
             .attn_out = try eng.allocF32Uninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
-            .ff_norm = try eng.allocF32Uninit(q_n, diag),
-            .ff_hid = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
+            .ff_norm = try eng.allocActUninit(q_n, diag),
+            .ff_hid = try eng.allocActUninit(B * max_lq * d_ff, diag),
             .ss_in = try eng.allocF32(1, diag),
             .ss_base_hid = try eng.allocF32Uninit(64, diag),
             .ss_base_out = try eng.allocF32Uninit(E, diag),
@@ -1147,6 +1147,7 @@ const BlockScratch = struct {
         self.q.deinit();
         self.k.deinit();
         self.v.deinit();
+        self.qkv_tmp.deinit();
         self.attn_out.deinit();
         self.proj_out.deinit();
         self.ff_norm.deinit();
@@ -1187,12 +1188,12 @@ fn runCrossAttnBlock(
     const nq = B * Lq;
     const nkv = B * Lk;
 
-    try eng.rmsNorm(q_in, blk.ln_q, sc.q_norm, nq, E, RMS_EPS, diag);
-    try eng.rmsNorm(kv_in, blk.ln_kv, sc.kv_norm, nkv, E, RMS_EPS, diag);
+    try eng.rmsNormAct(q_in, blk.ln_q, sc.q_norm, nq, E, RMS_EPS, diag);
+    try eng.rmsNormAct(kv_in, blk.ln_kv, sc.kv_norm, nkv, E, RMS_EPS, diag);
 
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
-    try eng.linear(sc.kv_norm, blk.k_proj, sc.k, nkv, false, diag);
-    try eng.linear(sc.kv_norm, blk.v_proj, sc.v, nkv, false, diag);
+    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
+    try eng.linearActIn(sc.kv_norm, blk.kv_proj, sc.qkv_tmp, nkv, false, diag);
+    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, nkv, E, diag);
 
     try eng.rmsNorm(sc.q, blk.q_norm, sc.q, nq * nhead, D, RMS_EPS, diag);
     try eng.rmsNorm(sc.k, blk.k_norm, sc.k, nkv * nhead, D, RMS_EPS, diag);
@@ -1208,11 +1209,9 @@ fn runCrossAttnBlock(
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
-    try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
-
-    try eng.rmsNorm(out, blk.ln2, sc.ff_norm, nq, E, RMS_EPS, diag);
-    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
-    try eng.linear(sc.ff_hid, blk.mlp2, out, nq, true, diag);
+    try eng.addRmsNormAct(out, sc.proj_out, blk.ln2, sc.ff_norm, nq, E, RMS_EPS, diag);
+    try eng.linearActInOutGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
+    try eng.linearActIn(sc.ff_hid, blk.mlp2, out, nq, true, diag);
 }
 
 fn runAggBlock(
@@ -1234,16 +1233,16 @@ fn runAggBlock(
     const nq = B * Lq;
     const nkv = B * Lk;
 
-    try eng.rmsNorm(q_in, blk.ln, sc.q_norm, nq, E, RMS_EPS, diag);
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
+    try eng.rmsNormAct(q_in, blk.ln, sc.q_norm, nq, E, RMS_EPS, diag);
 
     if (kv_in_opt) |kv_in| {
-        try eng.rmsNorm(kv_in, blk.ln, sc.kv_norm, nkv, E, RMS_EPS, diag);
-        try eng.linear(sc.kv_norm, blk.k_proj, sc.k, nkv, false, diag);
-        try eng.linear(sc.kv_norm, blk.v_proj, sc.v, nkv, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, nq, false, diag);
+        try eng.rmsNormAct(kv_in, blk.ln, sc.kv_norm, nkv, E, RMS_EPS, diag);
+        try eng.linearActIn(sc.kv_norm, blk.kv_proj.?, sc.qkv_tmp, nkv, false, diag);
+        try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, nkv, E, diag);
     } else {
-        try eng.linear(sc.q_norm, blk.k_proj, sc.k, nq, false, diag);
-        try eng.linear(sc.q_norm, blk.v_proj, sc.v, nq, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.qkv_proj.?, sc.qkv_tmp, nq, false, diag);
+        try eng.splitQkv(sc.qkv_tmp, sc.q, sc.k, sc.v, nq, E, diag);
     }
 
     // RoPE BEFORE QK-Norm (exact TabPFN v3.5 order)
@@ -1259,11 +1258,9 @@ fn runAggBlock(
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
-    try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
-
-    try eng.rmsNorm(out, blk.ln_mlp, sc.ff_norm, nq, E, RMS_EPS, diag);
-    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
-    try eng.linear(sc.ff_hid, blk.mlp2, out, nq, true, diag);
+    try eng.addRmsNormAct(out, sc.proj_out, blk.ln_mlp, sc.ff_norm, nq, E, RMS_EPS, diag);
+    try eng.linearActInOutGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, nq, diag);
+    try eng.linearActIn(sc.ff_hid, blk.mlp2, out, nq, true, diag);
 }
 
 fn runIclBlock(
@@ -1283,10 +1280,10 @@ fn runIclBlock(
     const D = E / nhead;
     const n_test = T - n_train;
 
-    try eng.rmsNorm(x, blk.ln, sc.q_norm, T, E, RMS_EPS, diag);
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, T, false, diag);
-    try eng.linear(sc.q_norm, blk.k_proj, sc.k, n_train, false, diag);
-    try eng.linear(sc.q_norm, blk.v_proj, sc.v, n_train, false, diag);
+    try eng.rmsNormAct(x, blk.ln, sc.q_norm, T, E, RMS_EPS, diag);
+    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, T, false, diag);
+    try eng.linearActIn(sc.q_norm, blk.kv_proj, sc.qkv_tmp, n_train, false, diag);
+    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, n_train, E, diag);
 
     try eng.rmsNorm(sc.q, blk.q_norm, sc.q, T * nhead, D, RMS_EPS, diag);
     try eng.rmsNorm(sc.k, blk.k_norm, sc.k, n_train * nhead, D, RMS_EPS, diag);
@@ -1312,24 +1309,37 @@ fn runIclBlock(
         try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, 1, T, n_train, nhead, nhead, D, scale, 0, diag);
     }
 
-    try eng.linear(sc.attn_out, blk.out_proj, x, T, true, diag);
-
-    try eng.rmsNorm(x, blk.ln_mlp, sc.ff_norm, T, E, RMS_EPS, diag);
-    try eng.linearGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, T, diag);
-    try eng.linear(sc.ff_hid, blk.mlp2, x, T, true, diag);
+    try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, T, false, diag);
+    try eng.addRmsNormAct(x, sc.proj_out, blk.ln_mlp, sc.ff_norm, T, E, RMS_EPS, diag);
+    try eng.linearActInOutGelu(sc.ff_norm, blk.mlp0, sc.ff_hid, T, diag);
+    try eng.linearActIn(sc.ff_hid, blk.mlp2, x, T, true, diag);
 }
 
 fn runPreHeadMlp(eng: *compute.Engine, m: PreHeadMlp, x: metal.Buffer, out: metal.Buffer, rows: usize, E: usize, d_ff: usize, diag: *metal.Diag) !void {
-    const norm_buf = try eng.allocF32Uninit(rows * E, diag);
+    const norm_buf = try eng.allocActUninit(rows * E, diag);
     defer norm_buf.deinit();
-    const hid_buf = try eng.allocF32Uninit(rows * d_ff, diag);
+    const hid_buf = try eng.allocActUninit(rows * d_ff, diag);
     defer hid_buf.deinit();
 
     try eng.copyF32(x, out, rows * E, diag);
-    try eng.rmsNorm(x, m.norm, norm_buf, rows, E, RMS_EPS, diag);
-    try eng.linearGelu(norm_buf, m.mlp0, hid_buf, rows, diag);
-    try eng.linear(hid_buf, m.mlp2, out, rows, true, diag);
+    try eng.rmsNormAct(x, m.norm, norm_buf, rows, E, RMS_EPS, diag);
+    try eng.linearActInOutGelu(norm_buf, m.mlp0, hid_buf, rows, diag);
+    try eng.linearActIn(hid_buf, m.mlp2, out, rows, true, diag);
     try eng.sync(diag);
+}
+
+fn loadConcatLinear(eng: *compute.Engine, store: *const st.Store, k1: []const u8, k2: []const u8, k3_opt: ?[]const u8, diag: *metal.Diag) !compute.Linear {
+    const info1 = store.get(k1) orelse return error.TensorNotFound;
+    const rows = info1.shape[0];
+    const cols = info1.shape[1];
+    const n_parts: usize = if (k3_opt != null) 3 else 2;
+    const buf = try std.heap.smp_allocator.alloc(f32, n_parts * rows * cols);
+    defer std.heap.smp_allocator.free(buf);
+    _ = try store.readF32Into(k1, buf[0 .. rows * cols]);
+    _ = try store.readF32Into(k2, buf[rows * cols .. 2 * rows * cols]);
+    if (k3_opt) |k3| _ = try store.readF32Into(k3, buf[2 * rows * cols .. 3 * rows * cols]);
+    const w = try eng.makeWeightFromF32(buf, n_parts * rows, cols, diag);
+    return .{ .w = w, .b = null };
 }
 
 fn loadLn(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !LnWeights {
@@ -1376,6 +1386,7 @@ fn loadQassmax(eng: *compute.Engine, store: *const st.Store, prefix: []const u8,
 
 fn loadCrossAttnBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !CrossAttnBlock {
     var k1: [192]u8 = undefined;
+    var k2: [192]u8 = undefined;
     const ln_q = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm_q.weight", .{prefix}) catch unreachable, diag);
     errdefer ln_q.deinit();
     const ln_kv = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm_kv.weight", .{prefix}) catch unreachable, diag);
@@ -1384,10 +1395,15 @@ fn loadCrossAttnBlock(eng: *compute.Engine, store: *const st.Store, prefix: []co
     errdefer ln2.deinit();
     const qp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attn.q_projection.weight", .{prefix}) catch unreachable, null, diag);
     errdefer qp.deinit();
-    const kp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attn.k_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer kp.deinit();
-    const vp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attn.v_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer vp.deinit();
+    const kvp = try loadConcatLinear(
+        eng,
+        store,
+        std.fmt.bufPrint(&k1, "{s}.attn.k_projection.weight", .{prefix}) catch unreachable,
+        std.fmt.bufPrint(&k2, "{s}.attn.v_projection.weight", .{prefix}) catch unreachable,
+        null,
+        diag,
+    );
+    errdefer kvp.deinit();
     const op = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attn.out_projection.weight", .{prefix}) catch unreachable, null, diag);
     errdefer op.deinit();
     const qn = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.attn.q_norm.weight", .{prefix}) catch unreachable, diag);
@@ -1411,8 +1427,7 @@ fn loadCrossAttnBlock(eng: *compute.Engine, store: *const st.Store, prefix: []co
         .ln_kv = ln_kv,
         .ln2 = ln2,
         .q_proj = qp,
-        .k_proj = kp,
-        .v_proj = vp,
+        .kv_proj = kvp,
         .out_proj = op,
         .q_norm = qn,
         .k_norm = kn,
@@ -1422,18 +1437,40 @@ fn loadCrossAttnBlock(eng: *compute.Engine, store: *const st.Store, prefix: []co
     };
 }
 
-fn loadAggBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !AggBlock {
+fn loadAggBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, is_self_attn: bool, diag: *metal.Diag) !AggBlock {
     var k1: [192]u8 = undefined;
+    var k2: [192]u8 = undefined;
+    var k3: [192]u8 = undefined;
     const ln = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm.weight", .{prefix}) catch unreachable, diag);
     errdefer ln.deinit();
     const ln_mlp = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm_mlp.weight", .{prefix}) catch unreachable, diag);
     errdefer ln_mlp.deinit();
-    const qp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attention.q_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer qp.deinit();
-    const kp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attention.k_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer kp.deinit();
-    const vp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attention.v_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer vp.deinit();
+    var qkvp: ?compute.Linear = null;
+    errdefer if (qkvp) |l| l.deinit();
+    var qp: ?compute.Linear = null;
+    errdefer if (qp) |l| l.deinit();
+    var kvp: ?compute.Linear = null;
+    errdefer if (kvp) |l| l.deinit();
+    if (is_self_attn) {
+        qkvp = try loadConcatLinear(
+            eng,
+            store,
+            std.fmt.bufPrint(&k1, "{s}.attention.q_projection.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.attention.k_projection.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k3, "{s}.attention.v_projection.weight", .{prefix}) catch unreachable,
+            diag,
+        );
+    } else {
+        qp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attention.q_projection.weight", .{prefix}) catch unreachable, null, diag);
+        kvp = try loadConcatLinear(
+            eng,
+            store,
+            std.fmt.bufPrint(&k1, "{s}.attention.k_projection.weight", .{prefix}) catch unreachable,
+            std.fmt.bufPrint(&k2, "{s}.attention.v_projection.weight", .{prefix}) catch unreachable,
+            null,
+            diag,
+        );
+    }
     const op = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.attention.out_projection.weight", .{prefix}) catch unreachable, null, diag);
     errdefer op.deinit();
     const qn = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.attention.q_norm.weight", .{prefix}) catch unreachable, diag);
@@ -1446,9 +1483,9 @@ fn loadAggBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
     return .{
         .ln = ln,
         .ln_mlp = ln_mlp,
+        .qkv_proj = qkvp,
         .q_proj = qp,
-        .k_proj = kp,
-        .v_proj = vp,
+        .kv_proj = kvp,
         .out_proj = op,
         .q_norm = qn,
         .k_norm = kn,
@@ -1459,16 +1496,22 @@ fn loadAggBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
 
 fn loadIclBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !IclBlock {
     var k1: [192]u8 = undefined;
+    var k2: [192]u8 = undefined;
     const ln = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm.weight", .{prefix}) catch unreachable, diag);
     errdefer ln.deinit();
     const ln_mlp = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.layernorm_mlp.weight", .{prefix}) catch unreachable, diag);
     errdefer ln_mlp.deinit();
     const qp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.icl_attention.q_projection.weight", .{prefix}) catch unreachable, null, diag);
     errdefer qp.deinit();
-    const kp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.icl_attention.k_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer kp.deinit();
-    const vp = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.icl_attention.v_projection.weight", .{prefix}) catch unreachable, null, diag);
-    errdefer vp.deinit();
+    const kvp = try loadConcatLinear(
+        eng,
+        store,
+        std.fmt.bufPrint(&k1, "{s}.icl_attention.k_projection.weight", .{prefix}) catch unreachable,
+        std.fmt.bufPrint(&k2, "{s}.icl_attention.v_projection.weight", .{prefix}) catch unreachable,
+        null,
+        diag,
+    );
+    errdefer kvp.deinit();
     const op = try eng.loadLinear(store, std.fmt.bufPrint(&k1, "{s}.icl_attention.out_projection.weight", .{prefix}) catch unreachable, null, diag);
     errdefer op.deinit();
     const qn = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.icl_attention.q_norm.weight", .{prefix}) catch unreachable, diag);
@@ -1485,8 +1528,7 @@ fn loadIclBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
         .ln = ln,
         .ln_mlp = ln_mlp,
         .q_proj = qp,
-        .k_proj = kp,
-        .v_proj = vp,
+        .kv_proj = kvp,
         .out_proj = op,
         .q_norm = qn,
         .k_norm = kn,

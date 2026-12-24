@@ -52,8 +52,7 @@ const KumoBlock = struct {
     query_norm: metal.Buffer, // [D]
     kv_norm: metal.Buffer, // [D]
     q_proj: compute.Linear, // [D, D]
-    k_proj: compute.Linear, // [D, D]
-    v_proj: compute.Linear, // [D, D]
+    kv_proj: compute.Linear, // [2D, D] fused KV
     out_proj: compute.Linear, // [D, D]
     head_scale: ?metal.Buffer = null, // [H] on GPU (LogScale / GatedLogScale)
     gate: ?GateMlp = null, // GatedLogScale only
@@ -66,8 +65,7 @@ const KumoBlock = struct {
         self.query_norm.deinit();
         self.kv_norm.deinit();
         self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.kv_proj.deinit();
         self.out_proj.deinit();
         if (self.head_scale) |hs| hs.deinit();
         if (self.gate) |g| g.deinit();
@@ -482,9 +480,10 @@ pub const Model = struct {
             try eng.broadcastRows(self.readout_token_gpu, ro_buf, R, K, cell_D, diag);
             try eng.concat3dTokens(ro_buf, cell_out, buf, R, K, C, cell_D, diag);
 
-            // 3. Interleaved Column + Row Encoder (same command buffer, zero sync!)
-            const max_seq_emb = @max(@max(R, M_ind), KC);
-            const emb_sc = try KumoScratch.init(eng, @max(C, R), max_seq_emb, @max(M_ind, KC), cell_D, self.cfg.num_embedding_heads, cell_D * 2, diag);
+            // 3. Interleaved Column + Row Encoder (same command buffer, zero sync, tight scratch!)
+            const max_nq_emb = @max(@max(C * M_ind, C * R), R * KC);
+            const max_nkv_emb = @max(@max(C * n_train, C * M_ind), R * KC);
+            const emb_sc = try KumoScratch.init(eng, max_nq_emb, max_nkv_emb, cell_D, self.cfg.num_embedding_heads, cell_D * 2, false, diag);
             defer emb_sc.deinit();
 
             const col_buf = try eng.allocF32Uninit(C * R * cell_D, diag);
@@ -549,11 +548,10 @@ pub const Model = struct {
         const result = try self.allocator.alloc(f32, n_test * out_dim);
         errdefer self.allocator.free(result);
         {
-            const icl_sc = try KumoScratch.init(eng, 1, R, n_train, icl_D, self.cfg.num_icl_heads, icl_D * 2, diag);
-            defer icl_sc.deinit();
-
             const kv_heads_q = self.cfg.num_icl_kv_heads_for_query;
             const use_gqa = kv_heads_q < self.cfg.num_icl_heads;
+            const icl_sc = try KumoScratch.init(eng, R, n_train, icl_D, self.cfg.num_icl_heads, icl_D * 2, use_gqa, diag);
+            defer icl_sc.deinit();
             const n_icl = self.cfg.num_icl_layers;
 
             const test_in = row_repr.sub(n_train * icl_D * @sizeOf(f32), n_test * icl_D * @sizeOf(f32));
@@ -734,36 +732,38 @@ pub fn predictRegression(
 // ============================================================================
 
 const KumoScratch = struct {
-    q_norm: metal.Buffer,
-    kv_norm: metal.Buffer,
-    q: metal.Buffer,
-    k: metal.Buffer,
-    v: metal.Buffer,
-    k_gqa: metal.Buffer,
-    v_gqa: metal.Buffer,
-    attn_out: metal.Buffer,
-    proj_out: metal.Buffer,
-    mlp_norm: metal.Buffer,
-    mlp_hid: metal.Buffer,
-    gate_hid: metal.Buffer,
-    gate_out: metal.Buffer,
+    q_norm: metal.Buffer, // Act (FP16 when --f16)
+    kv_norm: metal.Buffer, // Act
+    q: metal.Buffer, // FP32
+    k: metal.Buffer, // FP32
+    v: metal.Buffer, // FP32
+    qkv_tmp: metal.Buffer, // FP32 [2*max_nkv * D]
+    k_gqa: ?metal.Buffer, // FP32 (GQA only)
+    v_gqa: ?metal.Buffer, // FP32 (GQA only)
+    attn_out: metal.Buffer, // FP32
+    proj_out: metal.Buffer, // FP32
+    mlp_norm: metal.Buffer, // Act
+    mlp_hid: metal.Buffer, // Act
+    gate_hid: metal.Buffer, // FP32
+    gate_out: metal.Buffer, // FP32
 
-    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, D: usize, H: usize, d_ff: usize, diag: *metal.Diag) !KumoScratch {
-        const q_n = B * max_lq * D;
-        const kv_n = B * max_lk * D;
+    fn init(eng: *compute.Engine, max_nq: usize, max_nkv: usize, D: usize, H: usize, d_ff: usize, need_gqa: bool, diag: *metal.Diag) !KumoScratch {
+        const q_n = max_nq * D;
+        const kv_n = max_nkv * D;
         return .{
-            .q_norm = try eng.allocF32Uninit(q_n, diag),
-            .kv_norm = try eng.allocF32Uninit(kv_n, diag),
+            .q_norm = try eng.allocActUninit(q_n, diag),
+            .kv_norm = try eng.allocActUninit(kv_n, diag),
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
-            .k_gqa = try eng.allocF32Uninit(kv_n, diag),
-            .v_gqa = try eng.allocF32Uninit(kv_n, diag),
+            .qkv_tmp = try eng.allocF32Uninit(2 * kv_n, diag),
+            .k_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
+            .v_gqa = if (need_gqa) try eng.allocF32Uninit(kv_n, diag) else null,
             .attn_out = try eng.allocF32Uninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
-            .mlp_norm = try eng.allocF32Uninit(q_n, diag),
-            .mlp_hid = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
-            .gate_hid = try eng.allocF32Uninit(B * max_lq * H * 64, diag),
+            .mlp_norm = try eng.allocActUninit(q_n, diag),
+            .mlp_hid = try eng.allocActUninit(max_nq * d_ff, diag),
+            .gate_hid = try eng.allocF32Uninit(max_nq * H * 64, diag),
             .gate_out = try eng.allocF32Uninit(q_n, diag),
         };
     }
@@ -774,8 +774,9 @@ const KumoScratch = struct {
         self.q.deinit();
         self.k.deinit();
         self.v.deinit();
-        self.k_gqa.deinit();
-        self.v_gqa.deinit();
+        self.qkv_tmp.deinit();
+        if (self.k_gqa) |b| b.deinit();
+        if (self.v_gqa) |b| b.deinit();
         self.attn_out.deinit();
         self.proj_out.deinit();
         self.mlp_norm.deinit();
@@ -806,17 +807,12 @@ fn runKumoBlock(
     const nq = B * Lq;
     const nkv = B * Lk;
 
-    // 1. Pre-RMSNorm (separate query_norm and key_value_norm weights!)
-    try eng.rmsNorm(q_in, blk.query_norm, sc.q_norm, nq, D, FLT_EPS, diag);
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
-
-    if (kv_in_opt) |kv_in| {
-        try eng.rmsNorm(kv_in, blk.kv_norm, sc.kv_norm, nkv, D, FLT_EPS, diag);
-    } else {
-        try eng.rmsNorm(q_in, blk.kv_norm, sc.kv_norm, nkv, D, FLT_EPS, diag);
-    }
-    try eng.linear(sc.kv_norm, blk.k_proj, sc.k, nkv, false, diag);
-    try eng.linear(sc.kv_norm, blk.v_proj, sc.v, nkv, false, diag);
+    // 1. Pre-RMSNorm (distinct query_norm & kv_norm weights in Kumo!) + Q & fused KV
+    try eng.rmsNormAct(q_in, blk.query_norm, sc.q_norm, nq, D, FLT_EPS, diag);
+    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
+    try eng.rmsNormAct(kv_in_opt orelse q_in, blk.kv_norm, sc.kv_norm, nkv, D, FLT_EPS, diag);
+    try eng.linearActIn(sc.kv_norm, blk.kv_proj, sc.qkv_tmp, nkv, false, diag);
+    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, nkv, D, diag);
 
     // 2. Optional RoPE (before Q/K RMSNorm!)
     if (use_rope) {
@@ -840,17 +836,14 @@ fn runKumoBlock(
         }
     }
 
-    // 5. SDPA + out_proj + residual (ZERO sync copy!)
+    // 5. SDPA + out_proj + fused Add+RMSNorm + FP16 AMP MLP
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, Hkv, hd, scale, 0, diag);
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) try eng.copyF32(q_in, out, nq * D, diag);
-    try eng.addScaled(out, sc.proj_out, nq * D, 1.0, diag);
-
-    // 6. Pre-RMSNorm MLP (GELU) + residual
-    try eng.rmsNorm(out, blk.mlp_norm, sc.mlp_norm, nq, D, FLT_EPS, diag);
-    try eng.linearGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, nq, diag);
-    try eng.linear(sc.mlp_hid, blk.mlp_fc2, out, nq, true, diag);
+    try eng.addRmsNormAct(out, sc.proj_out, blk.mlp_norm, sc.mlp_norm, nq, D, FLT_EPS, diag);
+    try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, nq, diag);
+    try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, out, nq, true, diag);
 }
 
 fn runKumoIclGqaBlock(
@@ -872,52 +865,48 @@ fn runKumoIclGqaBlock(
     const ctx_buf = row_repr.sub(0, n_train * D * @sizeOf(f32));
     const tst_buf = row_repr.sub(n_train * D * @sizeOf(f32), n_test * D * @sizeOf(f32));
 
-    // Project K, V from key_value_norm(ctx) ONCE with all H heads
-    try eng.rmsNorm(ctx_buf, blk.kv_norm, sc.kv_norm, n_train, D, FLT_EPS, diag);
-    try eng.linear(sc.kv_norm, blk.k_proj, sc.k, n_train, false, diag);
-    try eng.linear(sc.kv_norm, blk.v_proj, sc.v, n_train, false, diag);
+    // Project fused KV from key_value_norm(ctx) ONCE with all H heads
+    try eng.rmsNormAct(ctx_buf, blk.kv_norm, sc.kv_norm, n_train, D, FLT_EPS, diag);
+    try eng.linearActIn(sc.kv_norm, blk.kv_proj, sc.qkv_tmp, n_train, false, diag);
+    try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, n_train, D, diag);
     try eng.rmsNorm(sc.k, null, sc.k, n_train * H, hd, QK_EPS, diag);
 
     // Slice leading kv_heads_q heads for query rows (ZERO sync!)
     const gqa_w = kv_heads_q * hd;
-    try eng.sliceKvHeads(sc.k, sc.k_gqa, n_train, D, gqa_w, diag);
-    try eng.sliceKvHeads(sc.v, sc.v_gqa, n_train, D, gqa_w, diag);
+    try eng.sliceKvHeads(sc.k, sc.k_gqa.?, n_train, D, gqa_w, diag);
+    try eng.sliceKvHeads(sc.v, sc.v_gqa.?, n_train, D, gqa_w, diag);
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
     // 1. Context rows (0..n_train) attend to FULL H KV heads (skipped on last layer)
     if (!is_last) {
-        try eng.rmsNorm(ctx_buf, blk.query_norm, sc.q_norm, n_train, D, FLT_EPS, diag);
-        try eng.linear(sc.q_norm, blk.q_proj, sc.q, n_train, false, diag);
+        try eng.rmsNormAct(ctx_buf, blk.query_norm, sc.q_norm, n_train, D, FLT_EPS, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, n_train, false, diag);
         try eng.rmsNorm(sc.q, null, sc.q, n_train * H, hd, QK_EPS, diag);
         if (blk.head_scale) |hs| {
             try eng.logScaleApply(sc.q, hs, null, n_train, H, hd, n_train, diag);
         }
         try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, 1, n_train, n_train, H, H, hd, scale, 0, diag);
         try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_train, false, diag);
-        try eng.addScaled(ctx_buf, sc.proj_out, n_train * D, 1.0, diag);
-
-        try eng.rmsNorm(ctx_buf, blk.mlp_norm, sc.mlp_norm, n_train, D, FLT_EPS, diag);
-        try eng.linearGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_train, diag);
-        try eng.linear(sc.mlp_hid, blk.mlp_fc2, ctx_buf, n_train, true, diag);
+        try eng.addRmsNormAct(ctx_buf, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_train, D, FLT_EPS, diag);
+        try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_train, diag);
+        try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, ctx_buf, n_train, true, diag);
     }
 
     // 2. Query rows (n_train..R) attend to sliced kv_heads_q KV heads (GQA)
     const dst = if (is_last) test_out else tst_buf;
-    try eng.rmsNorm(tst_buf, blk.query_norm, sc.q_norm, n_test, D, FLT_EPS, diag);
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, n_test, false, diag);
+    try eng.rmsNormAct(tst_buf, blk.query_norm, sc.q_norm, n_test, D, FLT_EPS, diag);
+    try eng.linearActIn(sc.q_norm, blk.q_proj, sc.q, n_test, false, diag);
     try eng.rmsNorm(sc.q, null, sc.q, n_test * H, hd, QK_EPS, diag);
     if (blk.head_scale) |hs| {
         try eng.logScaleApply(sc.q, hs, null, n_test, H, hd, n_train, diag);
     }
-    try eng.sdpaBatched(sc.q, sc.k_gqa, sc.v_gqa, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
+    try eng.sdpaBatched(sc.q, sc.k_gqa.?, sc.v_gqa.?, sc.attn_out, 1, n_test, n_train, H, kv_heads_q, hd, scale, 0, diag);
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, n_test, false, diag);
     if (is_last) try eng.copyF32(tst_buf, dst, n_test * D, diag);
-    try eng.addScaled(dst, sc.proj_out, n_test * D, 1.0, diag);
-
-    try eng.rmsNorm(dst, blk.mlp_norm, sc.mlp_norm, n_test, D, FLT_EPS, diag);
-    try eng.linearGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_test, diag);
-    try eng.linear(sc.mlp_hid, blk.mlp_fc2, dst, n_test, true, diag);
+    try eng.addRmsNormAct(dst, sc.proj_out, blk.mlp_norm, sc.mlp_norm, n_test, D, FLT_EPS, diag);
+    try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, n_test, diag);
+    try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, dst, n_test, true, diag);
     _ = R;
 }
 
@@ -930,7 +919,7 @@ fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.St
     const kv_norm = try eng.loadF32Tensor(store, std.fmt.bufPrint(&k1, "{s}.key_value_norm.weight", .{prefix}) catch unreachable, diag);
     errdefer kv_norm.deinit();
 
-    // Split qkv_lin [3D, D] -> q, k, v
+    // Split qkv_lin [3D, D] -> Q [D, D] + fused KV [2D, D] (distinct query_norm & key_value_norm weights)
     const qkv_wk = std.fmt.bufPrint(&k1, "{s}.attn.qkv_lin.weight", .{prefix}) catch unreachable;
     const qkv_bk = std.fmt.bufPrint(&k2, "{s}.attn.qkv_lin.bias", .{prefix}) catch unreachable;
     const winfo = store.get(qkv_wk) orelse return error.TensorNotFound;
@@ -946,21 +935,27 @@ fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.St
         _ = try store.readF32Into(qkv_bk, full_b.?);
     }
 
-    var qkv: [3]compute.Linear = undefined;
-    var ql: usize = 0;
-    errdefer for (qkv[0..ql]) |l| l.deinit();
-    for (0..3) |s| {
-        const w = try eng.makeWeightFromF32(full_w[s * D * D .. (s + 1) * D * D], D, D, diag);
-        errdefer w.deinit();
-        var bb: ?metal.Buffer = null;
-        if (full_b) |fb| {
-            const bbuf = try eng.allocF32Uninit(D, diag);
-            @memcpy(bbuf.slice(f32)[0..D], fb[s * D .. (s + 1) * D]);
-            bb = bbuf;
-        }
-        qkv[s] = .{ .w = w, .b = bb };
-        ql += 1;
+    const wq = try eng.makeWeightFromF32(full_w[0 .. D * D], D, D, diag);
+    errdefer wq.deinit();
+    var bq: ?metal.Buffer = null;
+    if (full_b) |fb| {
+        const bbuf = try eng.allocF32Uninit(D, diag);
+        @memcpy(bbuf.slice(f32)[0..D], fb[0..D]);
+        bq = bbuf;
     }
+    errdefer if (bq) |b| b.deinit();
+    const q_proj: compute.Linear = .{ .w = wq, .b = bq };
+
+    const wkv = try eng.makeWeightFromF32(full_w[D * D .. 3 * D * D], 2 * D, D, diag);
+    errdefer wkv.deinit();
+    var bkv: ?metal.Buffer = null;
+    if (full_b) |fb| {
+        const bbuf = try eng.allocF32Uninit(2 * D, diag);
+        @memcpy(bbuf.slice(f32)[0 .. 2 * D], fb[D .. 3 * D]);
+        bkv = bbuf;
+    }
+    const kv_proj: compute.Linear = .{ .w = wkv, .b = bkv };
+    errdefer kv_proj.deinit();
 
     const out_proj = try eng.loadLinear(
         store,
@@ -1022,9 +1017,8 @@ fn loadKumoBlock(allocator: Allocator, eng: *compute.Engine, store: *const st.St
     return .{
         .query_norm = query_norm,
         .kv_norm = kv_norm,
-        .q_proj = qkv[0],
-        .k_proj = qkv[1],
-        .v_proj = qkv[2],
+        .q_proj = q_proj,
+        .kv_proj = kv_proj,
         .out_proj = out_proj,
         .head_scale = head_scale,
         .gate = gate,

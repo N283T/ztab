@@ -30,12 +30,12 @@ struct GemmParams {
     uint has_bias;
 };
 
-template <typename AT, typename WT, typename MMA_T>
+template <typename InT, typename OutT, typename AT, typename WT, typename MMA_T>
 inline void gemm_nt_64x64_impl(
-    device const float *X,
+    device const InT *X,
     device const WT *W,
     device const float *bias,
-    device float *Y,
+    device OutT *Y,
     constant GemmParams &p,
     threadgroup AT *shared,
     uint3 tg,
@@ -69,7 +69,7 @@ inline void gemm_nt_64x64_impl(
                 const uint vidx = tid + s * 128;
                 const uint rm = vidx >> 3;
                 const uint rk = (vidx & 7u) << 2;
-                const float4 xv = *((device const float4 *)(X + (ulong)(m0 + rm) * p.K + (k0 + rk)));
+                const vec<InT, 4> xv = *((device const vec<InT, 4> *)(X + (ulong)(m0 + rm) * p.K + (k0 + rk)));
                 threadgroup AT *dst = As + rm * LD + rk;
                 dst[0] = AT(xv.x);
                 dst[1] = AT(xv.y);
@@ -134,11 +134,13 @@ inline void gemm_nt_64x64_impl(
     const bool accum = (p.has_bias & 2u) != 0u;
     const bool apply_gelu = (p.has_bias & 4u) != 0u;
 
-    if (!add_bias && !accum && !apply_gelu && full_m && full_n) {
-        UNROLL for (uint i = 0; i < TM; i++)
-            UNROLL for (uint j = 0; j < TN; j++)
-                simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
-        return;
+    if constexpr (sizeof(OutT) == 4) {
+        if (!add_bias && !accum && !apply_gelu && full_m && full_n) {
+            UNROLL for (uint i = 0; i < TM; i++)
+                UNROLL for (uint j = 0; j < TN; j++)
+                    simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.N + (n0 + sn + j * 8), p.N);
+            return;
+        }
     }
 
     // 2-pass 32x64 threadgroup staging fits inside 9 KiB (half/bfloat) shared buffer.
@@ -164,7 +166,7 @@ inline void gemm_nt_64x64_impl(
                 if (add_bias) v += bias[gn];
                 if (apply_gelu) v = gelu_exact(v);
                 const ulong out_idx = (ulong)gm * p.N + gn;
-                Y[out_idx] = accum ? (Y[out_idx] + v) : v;
+                Y[out_idx] = OutT(accum ? (float(Y[out_idx]) + v) : v);
             }
         }
         if (p_half == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -182,7 +184,7 @@ kernel void gemm_f32_nt(
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float shared[64 * 72]; // 18 KiB (As + Bs, aliased to 32x64 float C staging)
-    gemm_nt_64x64_impl<float, float, simdgroup_float8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+    gemm_nt_64x64_impl<float, float, float, float, simdgroup_float8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 kernel void gemm_bf16_nt(
@@ -196,7 +198,7 @@ kernel void gemm_bf16_nt(
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup bfloat shared[64 * 72]; // 9 KiB (As + Bs, aliased to 32x64 float C staging)
-    gemm_nt_64x64_impl<bfloat, bfloat, simdgroup_bfloat8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+    gemm_nt_64x64_impl<float, float, bfloat, bfloat, simdgroup_bfloat8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 kernel void gemm_f16_nt(
@@ -210,7 +212,49 @@ kernel void gemm_f16_nt(
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup half shared[64 * 72]; // 9 KiB (As + Bs, aliased to 32x64 float C staging)
-    gemm_nt_64x64_impl<half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+    gemm_nt_64x64_impl<float, float, half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+}
+
+kernel void gemm_f16_x16_y32_nt(
+    device const half *X [[buffer(0)]],
+    device const half *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half shared[64 * 72];
+    gemm_nt_64x64_impl<half, float, half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+}
+
+kernel void gemm_f16_x16_y16_nt(
+    device const half *X [[buffer(0)]],
+    device const half *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device half *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half shared[64 * 72];
+    gemm_nt_64x64_impl<half, half, half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
+}
+
+kernel void gemm_f16_x32_y16_nt(
+    device const float *X [[buffer(0)]],
+    device const half *W [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device half *Y [[buffer(3)]],
+    constant GemmParams &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half shared[64 * 72];
+    gemm_nt_64x64_impl<float, half, half, half, simdgroup_half8x8>(X, W, bias, Y, p, shared, tg, tid, sg);
 }
 
 // ============================================================================
@@ -374,7 +418,8 @@ kernel void gemm_q8_nt(
 }
 
 // ============================================================================
-// 2. LayerNorm & RMSNorm (one threadgroup of 128 threads per row)
+// 2. LayerNorm & RMSNorm (1-simdgroup warp for dim <= 256, 128-thread TG for larger)
+//    + Fused Residual-Add & FP16 AMP output variants
 // ============================================================================
 
 struct NormParams {
@@ -384,39 +429,95 @@ struct NormParams {
     uint flags; // bit 0: has_weight, bit 1: has_bias (layer_norm) / clamp_eps (rms_norm)
 };
 
-kernel void layer_norm(
-    device const float *X [[buffer(0)]],
-    device const float *W [[buffer(1)]],
-    device const float *B [[buffer(2)]],
-    device float *Y [[buffer(3)]],
-    constant NormParams &p [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+template <typename OutT, bool AddRes>
+inline void layer_norm_warp_impl(
+    device float *X,
+    device const float *delta,
+    device const float *W,
+    device const float *B,
+    device OutT *Y,
+    constant NormParams &p,
+    uint row,
+    uint lane
 ) {
     if (row >= p.rows) return;
-    device const float *xr = X + (ulong)row * p.dim;
-    device float *yr = Y + (ulong)row * p.dim;
+    device float *xr = X + (ulong)row * p.dim;
+    device const float *dr = AddRes ? (delta + (ulong)row * p.dim) : nullptr;
+    device OutT *yr = Y + (ulong)row * p.dim;
+
+    float vals[8];
+    uint k = 0;
+    float sum = 0.0f;
+    for (uint c = lane; c < p.dim; c += 32) {
+        float v = xr[c];
+        if constexpr (AddRes) {
+            v += dr[c];
+            xr[c] = v;
+        }
+        vals[k++] = v;
+        sum += v;
+    }
+    const float mean = simd_sum(sum) / float(p.dim);
+    float vsum = 0.0f;
+    for (uint i = 0; i < k; i++) {
+        const float d = vals[i] - mean;
+        vsum += d * d;
+    }
+    const float inv_std = rsqrt(simd_sum(vsum) / float(p.dim) + p.eps);
+    const bool has_w = (p.flags & 1u) != 0u;
+    const bool has_b = (p.flags & 2u) != 0u;
+    uint i = 0;
+    for (uint c = lane; c < p.dim; c += 32) {
+        float v = (vals[i++] - mean) * inv_std;
+        if (has_w) v *= W[c];
+        if (has_b) v += B[c];
+        yr[c] = OutT(v);
+    }
+}
+
+template <typename OutT, bool AddRes>
+inline void layer_norm_tg_impl(
+    device float *X,
+    device const float *delta,
+    device const float *W,
+    device const float *B,
+    device OutT *Y,
+    constant NormParams &p,
+    threadgroup float *s_sum,
+    threadgroup float *s_vsum,
+    uint row,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    if (row >= p.rows) return;
+    device float *xr = X + (ulong)row * p.dim;
+    device const float *dr = AddRes ? (delta + (ulong)row * p.dim) : nullptr;
+    device OutT *yr = Y + (ulong)row * p.dim;
 
     float sum = 0.0f;
-    for (uint c = tid; c < p.dim; c += 128) sum += xr[c];
+    for (uint c = tid; c < p.dim; c += 128) {
+        float v = xr[c];
+        if constexpr (AddRes) {
+            v += dr[c];
+            xr[c] = v;
+        }
+        sum += v;
+    }
     sum = simd_sum(sum);
-    threadgroup float s_sum[4];
-    threadgroup float s_vsum[4];
     if (lane == 0) s_sum[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(p.dim);
+    const float mean = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(p.dim);
 
     float vsum = 0.0f;
     for (uint c = tid; c < p.dim; c += 128) {
-        float d = xr[c] - mean;
+        const float d = xr[c] - mean;
         vsum += d * d;
     }
     vsum = simd_sum(vsum);
     if (lane == 0) s_vsum[sg] = vsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_std = rsqrt((s_vsum[0] + s_vsum[1] + s_vsum[2] + s_vsum[3]) / float(p.dim) + p.eps);
+    const float inv_std = rsqrt((s_vsum[0] + s_vsum[1] + s_vsum[2] + s_vsum[3]) / float(p.dim) + p.eps);
 
     const bool has_w = (p.flags & 1u) != 0u;
     const bool has_b = (p.flags & 2u) != 0u;
@@ -424,43 +525,149 @@ kernel void layer_norm(
         float v = (xr[c] - mean) * inv_std;
         if (has_w) v *= W[c];
         if (has_b) v += B[c];
-        yr[c] = v;
+        yr[c] = OutT(v);
     }
 }
 
-kernel void rms_norm(
-    device const float *X [[buffer(0)]],
-    device const float *W [[buffer(1)]],
-    device float *Y [[buffer(2)]],
-    constant NormParams &p [[buffer(3)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+template <typename OutT, bool AddRes>
+inline void rms_norm_warp_impl(
+    device float *X,
+    device const float *delta,
+    device const float *W,
+    device OutT *Y,
+    constant NormParams &p,
+    uint row,
+    uint lane
 ) {
     if (row >= p.rows) return;
-    device const float *xr = X + (ulong)row * p.dim;
-    device float *yr = Y + (ulong)row * p.dim;
+    device float *xr = X + (ulong)row * p.dim;
+    device const float *dr = AddRes ? (delta + (ulong)row * p.dim) : nullptr;
+    device OutT *yr = Y + (ulong)row * p.dim;
+
+    float vals[8];
+    uint k = 0;
+    float vsum = 0.0f;
+    for (uint c = lane; c < p.dim; c += 32) {
+        float v = xr[c];
+        if constexpr (AddRes) {
+            v += dr[c];
+            xr[c] = v;
+        }
+        vals[k++] = v;
+        vsum += v * v;
+    }
+    const float mean_sq = simd_sum(vsum) / float(p.dim);
+    const bool clamp_eps = (p.flags & 2u) != 0u;
+    const float inv_rms = rsqrt(clamp_eps ? max(mean_sq, p.eps) : (mean_sq + p.eps));
+    const bool has_w = (p.flags & 1u) != 0u;
+    uint i = 0;
+    for (uint c = lane; c < p.dim; c += 32) {
+        float v = vals[i++] * inv_rms;
+        if (has_w) v *= W[c];
+        yr[c] = OutT(v);
+    }
+}
+
+template <typename OutT, bool AddRes>
+inline void rms_norm_tg_impl(
+    device float *X,
+    device const float *delta,
+    device const float *W,
+    device OutT *Y,
+    constant NormParams &p,
+    threadgroup float *scratch,
+    uint row,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    if (row >= p.rows) return;
+    device float *xr = X + (ulong)row * p.dim;
+    device const float *dr = AddRes ? (delta + (ulong)row * p.dim) : nullptr;
+    device OutT *yr = Y + (ulong)row * p.dim;
 
     float vsum = 0.0f;
     for (uint c = tid; c < p.dim; c += 128) {
         float v = xr[c];
+        if constexpr (AddRes) {
+            v += dr[c];
+            xr[c] = v;
+        }
         vsum += v * v;
     }
     vsum = simd_sum(vsum);
-    threadgroup float scratch[4];
     if (lane == 0) scratch[sg] = vsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mean_sq = (scratch[0] + scratch[1] + scratch[2] + scratch[3]) / float(p.dim);
     const bool clamp_eps = (p.flags & 2u) != 0u;
-    float inv_rms = rsqrt(clamp_eps ? max(mean_sq, p.eps) : (mean_sq + p.eps));
+    const float inv_rms = rsqrt(clamp_eps ? max(mean_sq, p.eps) : (mean_sq + p.eps));
 
     const bool has_w = (p.flags & 1u) != 0u;
     for (uint c = tid; c < p.dim; c += 128) {
         float v = xr[c] * inv_rms;
         if (has_w) v *= W[c];
-        yr[c] = v;
+        yr[c] = OutT(v);
     }
+}
+
+kernel void layer_norm(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device const float *B [[buffer(2)]], device float *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_sum[4], s_vsum[4];
+    layer_norm_tg_impl<float, false>(X, nullptr, W, B, Y, p, s_sum, s_vsum, row, tid, sg, lane);
+}
+kernel void layer_norm_warp(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device const float *B [[buffer(2)]], device float *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    layer_norm_warp_impl<float, false>(X, nullptr, W, B, Y, p, row, lane);
+}
+kernel void layer_norm_f16(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device const float *B [[buffer(2)]], device half *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_sum[4], s_vsum[4];
+    layer_norm_tg_impl<half, false>(X, nullptr, W, B, Y, p, s_sum, s_vsum, row, tid, sg, lane);
+}
+kernel void layer_norm_warp_f16(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device const float *B [[buffer(2)]], device half *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    layer_norm_warp_impl<half, false>(X, nullptr, W, B, Y, p, row, lane);
+}
+
+kernel void add_layer_norm(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device const float *B [[buffer(3)]], device float *Y [[buffer(4)]], constant NormParams &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_sum[4], s_vsum[4];
+    layer_norm_tg_impl<float, true>(X, delta, W, B, Y, p, s_sum, s_vsum, row, tid, sg, lane);
+}
+kernel void add_layer_norm_warp(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device const float *B [[buffer(3)]], device float *Y [[buffer(4)]], constant NormParams &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    layer_norm_warp_impl<float, true>(X, delta, W, B, Y, p, row, lane);
+}
+kernel void add_layer_norm_f16(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device const float *B [[buffer(3)]], device half *Y [[buffer(4)]], constant NormParams &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_sum[4], s_vsum[4];
+    layer_norm_tg_impl<half, true>(X, delta, W, B, Y, p, s_sum, s_vsum, row, tid, sg, lane);
+}
+kernel void add_layer_norm_warp_f16(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device const float *B [[buffer(3)]], device half *Y [[buffer(4)]], constant NormParams &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    layer_norm_warp_impl<half, true>(X, delta, W, B, Y, p, row, lane);
+}
+
+kernel void rms_norm(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device float *Y [[buffer(2)]], constant NormParams &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4];
+    rms_norm_tg_impl<float, false>(X, nullptr, W, Y, p, scratch, row, tid, sg, lane);
+}
+kernel void rms_norm_warp(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device float *Y [[buffer(2)]], constant NormParams &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    rms_norm_warp_impl<float, false>(X, nullptr, W, Y, p, row, lane);
+}
+kernel void rms_norm_f16(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device half *Y [[buffer(2)]], constant NormParams &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4];
+    rms_norm_tg_impl<half, false>(X, nullptr, W, Y, p, scratch, row, tid, sg, lane);
+}
+kernel void rms_norm_warp_f16(device float *X [[buffer(0)]], device const float *W [[buffer(1)]], device half *Y [[buffer(2)]], constant NormParams &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    rms_norm_warp_impl<half, false>(X, nullptr, W, Y, p, row, lane);
+}
+
+kernel void add_rms_norm(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device float *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4];
+    rms_norm_tg_impl<float, true>(X, delta, W, Y, p, scratch, row, tid, sg, lane);
+}
+kernel void add_rms_norm_warp(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device float *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    rms_norm_warp_impl<float, true>(X, delta, W, Y, p, row, lane);
+}
+kernel void add_rms_norm_f16(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device half *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4];
+    rms_norm_tg_impl<half, true>(X, delta, W, Y, p, scratch, row, tid, sg, lane);
+}
+kernel void add_rms_norm_warp_f16(device float *X [[buffer(0)]], device const float *delta [[buffer(1)]], device const float *W [[buffer(2)]], device half *Y [[buffer(3)]], constant NormParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    rms_norm_warp_impl<half, true>(X, delta, W, Y, p, row, lane);
 }
 
 // ============================================================================
@@ -770,7 +977,7 @@ inline void sdpa_flash_impl(
     const ulong kv_stride = (ulong)p.Hkv * D;
 
     threadgroup float *Ss_sg = Ss + sg * (8 * BN);
-    threadgroup ST *Ps_sg = Ps + sg * (8 * BN);
+    threadgroup ST *Ps_sg = (sizeof(ST) == 4) ? (Ps + sg * (8 * BN)) : reinterpret_cast<threadgroup ST *>(Ss_sg);
     threadgroup float *Os_sg = Os + sg * (8 * D);
 
     // Stage Q[BM, D] into KV, pre-multiplied by scale
@@ -837,6 +1044,7 @@ inline void sdpa_flash_impl(
         const float m_new = max(m_old, lmax);
         const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
 
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         float lsum = 0.0f;
         UNROLL for (uint t = 0; t < COLS_PER_LANE_S; t++) {
             const uint c = lc * COLS_PER_LANE_S + t;
@@ -1064,10 +1272,9 @@ kernel void sdpa_flash_f16_d32(
 ) {
     threadgroup half KV[32 * 36];
     threadgroup float Ss[4 * 8 * 32];
-    threadgroup half Ps[4 * 8 * 32];
     threadgroup float Os[4 * 8 * 32];
     threadgroup float rm[32], rl[32], ra[32];
-    sdpa_flash_impl<32, 32, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, Ps, Os, rm, rl, ra, tg, tid, sg, lane);
+    sdpa_flash_impl<32, 32, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), Os, rm, rl, ra, tg, tid, sg, lane);
 }
 
 kernel void sdpa_flash_f16_d64(
@@ -1079,10 +1286,9 @@ kernel void sdpa_flash_f16_d64(
 ) {
     threadgroup half KV[32 * 68];
     threadgroup float Ss[4 * 8 * 32];
-    threadgroup half Ps[4 * 8 * 32];
     threadgroup float Os[4 * 8 * 64];
     threadgroup float rm[32], rl[32], ra[32];
-    sdpa_flash_impl<64, 32, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, Ps, Os, rm, rl, ra, tg, tid, sg, lane);
+    sdpa_flash_impl<64, 32, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), Os, rm, rl, ra, tg, tid, sg, lane);
 }
 
 kernel void sdpa_flash_f16_d128(
@@ -1094,10 +1300,9 @@ kernel void sdpa_flash_f16_d128(
 ) {
     threadgroup half KV[32 * 132];
     threadgroup float Ss[4 * 8 * 16];
-    threadgroup half Ps[4 * 8 * 16];
     threadgroup float Os[4 * 8 * 128];
     threadgroup float rm[32], rl[32], ra[32];
-    sdpa_flash_impl<128, 16, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, Ps, Os, rm, rl, ra, tg, tid, sg, lane);
+    sdpa_flash_impl<128, 16, half, simdgroup_half8x8>(Q, K, V, O, p, KV, Ss, reinterpret_cast<threadgroup half *>(Ss), Os, rm, rl, ra, tg, tid, sg, lane);
 }
 
 // ============================================================================
@@ -1258,4 +1463,72 @@ kernel void causilo_emb_post(
     if (nan_mask[rc] != 0.0f) v += missing_emb[d];
     if (r < p.n_train) v += y_emb[(ulong)r * p.W + d];
     feat[i] = v;
+}
+
+struct SplitQkvParams { uint M, D; };
+kernel void split_qkv(
+    device const float *qkv [[buffer(0)]],
+    device float *q [[buffer(1)]],
+    device float *k [[buffer(2)]],
+    device float *v [[buffer(3)]],
+    constant SplitQkvParams &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.M * p.D;
+    if (i >= total) return;
+    const uint d = i % p.D;
+    const uint r = i / p.D;
+    const ulong base = (ulong)r * 3u * p.D;
+    q[i] = qkv[base + d];
+    k[i] = qkv[base + p.D + d];
+    v[i] = qkv[base + 2u * p.D + d];
+}
+
+kernel void split_kv(
+    device const float *kv [[buffer(0)]],
+    device float *k [[buffer(1)]],
+    device float *v [[buffer(2)]],
+    constant SplitQkvParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.M * p.D;
+    if (i >= total) return;
+    const uint d = i % p.D;
+    const uint r = i / p.D;
+    const ulong base = (ulong)r * 2u * p.D;
+    k[i] = kv[base + d];
+    v[i] = kv[base + p.D + d];
+}
+
+struct SwigluSplitParams { uint rows, d_ff; };
+kernel void swiglu_split_mul_f32(
+    device const float *gv [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant SwigluSplitParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.rows * p.d_ff;
+    if (i >= total) return;
+    const uint j = i % p.d_ff;
+    const uint r = i / p.d_ff;
+    const ulong base = (ulong)r * 2u * p.d_ff;
+    const float g = gv[base + j];
+    const float v = gv[base + p.d_ff + j];
+    out[i] = (g / (1.0f + exp(-g))) * v;
+}
+
+kernel void swiglu_split_mul_f16(
+    device const half *gv [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    constant SwigluSplitParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint total = p.rows * p.d_ff;
+    if (i >= total) return;
+    const uint j = i % p.d_ff;
+    const uint r = i / p.d_ff;
+    const ulong base = (ulong)r * 2u * p.d_ff;
+    const float g = float(gv[base + j]);
+    const float v = float(gv[base + p.d_ff + j]);
+    out[i] = half((g / (1.0f + exp(-g))) * v);
 }

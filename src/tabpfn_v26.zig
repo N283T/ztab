@@ -34,16 +34,12 @@ pub const Config = struct {
 };
 
 const Block = struct {
-    // Along-row (feature) attention
-    row_q: compute.Linear,
-    row_k: compute.Linear,
-    row_v: compute.Linear,
+    // Along-row (feature) attention (fused QKV [3E, E])
+    row_qkv: compute.Linear,
     row_o: compute.Linear,
     ln_mha1: metal.Buffer,
-    // Along-column (cell/sample) attention
-    col_q: compute.Linear,
-    col_k: compute.Linear,
-    col_v: compute.Linear,
+    // Along-column (cell/sample) attention (fused QKV [3E, E])
+    col_qkv: compute.Linear,
     col_o: compute.Linear,
     ln_mha2: metal.Buffer,
     // MLP
@@ -52,14 +48,10 @@ const Block = struct {
     ln_mlp: metal.Buffer,
 
     fn deinit(self: Block) void {
-        self.row_q.deinit();
-        self.row_k.deinit();
-        self.row_v.deinit();
+        self.row_qkv.deinit();
         self.row_o.deinit();
         self.ln_mha1.deinit();
-        self.col_q.deinit();
-        self.col_k.deinit();
-        self.col_v.deinit();
+        self.col_qkv.deinit();
         self.col_o.deinit();
         self.ln_mha2.deinit();
         self.mlp0.deinit();
@@ -67,6 +59,19 @@ const Block = struct {
         self.ln_mlp.deinit();
     }
 };
+
+fn loadQkvLinear(eng: *compute.Engine, store: *const st.Store, kq: []const u8, kk: []const u8, kv: []const u8, diag: *metal.Diag) !compute.Linear {
+    const info = store.get(kq) orelse return error.TensorNotFound;
+    const rows = info.shape[0];
+    const cols = info.shape[1];
+    const buf = try std.heap.smp_allocator.alloc(f32, 3 * rows * cols);
+    defer std.heap.smp_allocator.free(buf);
+    _ = try store.readF32Into(kq, buf[0 .. rows * cols]);
+    _ = try store.readF32Into(kk, buf[rows * cols .. 2 * rows * cols]);
+    _ = try store.readF32Into(kv, buf[2 * rows * cols .. 3 * rows * cols]);
+    const w = try eng.makeWeightFromF32(buf, 3 * rows, cols, diag);
+    return .{ .w = w, .b = null };
+}
 
 pub const Model = struct {
     allocator: Allocator,
@@ -170,23 +175,31 @@ pub const Model = struct {
         }
         for (0..cfg.nlayers) |i| {
             var k: [160]u8 = undefined;
-            const rq = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_sample_attention_between_features.q_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer rq.deinit();
-            const rk = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_sample_attention_between_features.k_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer rk.deinit();
-            const rv = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_sample_attention_between_features.v_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer rv.deinit();
+            var k2: [160]u8 = undefined;
+            var k3: [160]u8 = undefined;
+            const rqkv = try loadQkvLinear(
+                eng,
+                &store,
+                std.fmt.bufPrint(&k, "blocks.{d}.per_sample_attention_between_features.q_projection.weight", .{i}) catch unreachable,
+                std.fmt.bufPrint(&k2, "blocks.{d}.per_sample_attention_between_features.k_projection.weight", .{i}) catch unreachable,
+                std.fmt.bufPrint(&k3, "blocks.{d}.per_sample_attention_between_features.v_projection.weight", .{i}) catch unreachable,
+                diag,
+            );
+            errdefer rqkv.deinit();
             const ro = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_sample_attention_between_features.out_projection.weight", .{i}) catch unreachable, null, diag);
             errdefer ro.deinit();
             const ln1 = try eng.loadF32Tensor(&store, std.fmt.bufPrint(&k, "blocks.{d}.layernorm_mha1.weight", .{i}) catch unreachable, diag);
             errdefer ln1.deinit();
 
-            const cq = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_column_attention_between_cells.q_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer cq.deinit();
-            const ck = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_column_attention_between_cells.k_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer ck.deinit();
-            const cv = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_column_attention_between_cells.v_projection.weight", .{i}) catch unreachable, null, diag);
-            errdefer cv.deinit();
+            const cqkv = try loadQkvLinear(
+                eng,
+                &store,
+                std.fmt.bufPrint(&k, "blocks.{d}.per_column_attention_between_cells.q_projection.weight", .{i}) catch unreachable,
+                std.fmt.bufPrint(&k2, "blocks.{d}.per_column_attention_between_cells.k_projection.weight", .{i}) catch unreachable,
+                std.fmt.bufPrint(&k3, "blocks.{d}.per_column_attention_between_cells.v_projection.weight", .{i}) catch unreachable,
+                diag,
+            );
+            errdefer cqkv.deinit();
             const co = try eng.loadLinear(&store, std.fmt.bufPrint(&k, "blocks.{d}.per_column_attention_between_cells.out_projection.weight", .{i}) catch unreachable, null, diag);
             errdefer co.deinit();
             const ln2 = try eng.loadF32Tensor(&store, std.fmt.bufPrint(&k, "blocks.{d}.layernorm_mha2.weight", .{i}) catch unreachable, diag);
@@ -199,14 +212,10 @@ pub const Model = struct {
             const ln3 = try eng.loadF32Tensor(&store, std.fmt.bufPrint(&k, "blocks.{d}.layernorm_mlp.weight", .{i}) catch unreachable, diag);
 
             blocks[i] = .{
-                .row_q = rq,
-                .row_k = rk,
-                .row_v = rv,
+                .row_qkv = rqkv,
                 .row_o = ro,
                 .ln_mha1 = ln1,
-                .col_q = cq,
-                .col_k = ck,
-                .col_v = cv,
+                .col_qkv = cqkv,
                 .col_o = co,
                 .ln_mha2 = ln2,
                 .mlp0 = m0,
@@ -509,25 +518,25 @@ pub const Model = struct {
             defer k_mqa.deinit();
             const v_mqa = try eng.allocF32Uninit(C_tot * N_eval * D, diag);
             defer v_mqa.deinit();
-            const ff_hid = try eng.allocF32Uninit(n_cells * (E * 2), diag);
+            const qkv_buf = try eng.allocF32Uninit(n_cells * 3 * E, diag);
+            defer qkv_buf.deinit();
+            const ff_hid = try eng.allocActUninit(n_cells * (E * 2), diag);
             defer ff_hid.deinit();
 
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
             for (self.blocks) |blk| {
-                // (a) Along-row attention between features: B=R, L=C_tot, H=3, D=64
-                try eng.linear(x_rce, blk.row_q, q_buf, n_cells, false, diag);
-                try eng.linear(x_rce, blk.row_k, k_buf, n_cells, false, diag);
-                try eng.linear(x_rce, blk.row_v, v_buf, n_cells, false, diag);
+                // (a) Along-row attention between features: B=R, L=C_tot, H=3, D=64 (fused QKV)
+                try eng.linear(x_rce, blk.row_qkv, qkv_buf, n_cells, false, diag);
+                try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
                 try eng.sdpaBatched(q_buf, k_buf, v_buf, a_out, R, C_tot, C_tot, H, H, D, scale, 0, diag);
                 try eng.linear(a_out, blk.row_o, x_rce, n_cells, true, diag);
                 try eng.rmsNorm(x_rce, blk.ln_mha1, x_rce, n_cells, E, RMS_EPS, diag);
 
-                // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention between cells (fully batched B=C_tot!)
+                // (b) Transpose [R, C_tot, E] -> [C_tot, R, E] & Along-column attention (fused QKV, fully batched B=C_tot!)
                 try eng.transposeRce(x_rce, x_cre, R, C_tot, E, diag);
-                try eng.linear(x_cre, blk.col_q, q_buf, n_cells, false, diag);
-                try eng.linear(x_cre, blk.col_k, k_buf, n_cells, false, diag);
-                try eng.linear(x_cre, blk.col_v, v_buf, n_cells, false, diag);
+                try eng.linear(x_cre, blk.col_qkv, qkv_buf, n_cells, false, diag);
+                try eng.splitQkv(qkv_buf, q_buf, k_buf, v_buf, n_cells, E, diag);
 
                 if (n_test > 0) {
                     try eng.split3dTokens(q_buf, q_tr_all, q_te_all, C_tot, N_eval, n_test, E, diag);
@@ -545,10 +554,10 @@ pub const Model = struct {
                 try eng.linear(a_out, blk.col_o, x_cre, n_cells, true, diag);
                 try eng.rmsNorm(x_cre, blk.ln_mha2, x_cre, n_cells, E, RMS_EPS, diag);
 
-                // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & fused MLP + Post-RMSNorm
+                // (c) Transpose back [C_tot, R, E] -> [R, C_tot, E] & fused FP16 AMP MLP + Post-RMSNorm
                 try eng.transposeRce(x_cre, x_rce, C_tot, R, E, diag);
-                try eng.linearGelu(x_rce, blk.mlp0, ff_hid, n_cells, diag);
-                try eng.linear(ff_hid, blk.mlp2, x_rce, n_cells, true, diag);
+                try eng.linearActOutGelu(x_rce, blk.mlp0, ff_hid, n_cells, diag);
+                try eng.linearActIn(ff_hid, blk.mlp2, x_rce, n_cells, true, diag);
                 try eng.rmsNorm(x_rce, blk.ln_mlp, x_rce, n_cells, E, RMS_EPS, diag);
             }
             try eng.sync(diag);

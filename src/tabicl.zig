@@ -63,9 +63,9 @@ const QassmaxWeights = struct {
 const MhaBlock = struct {
     norm1: LayerNormWeights,
     norm2: LayerNormWeights,
-    q_proj: compute.Linear,
-    k_proj: compute.Linear,
-    v_proj: compute.Linear,
+    qkv_proj: ?compute.Linear = null,
+    q_proj: ?compute.Linear = null,
+    kv_proj: ?compute.Linear = null,
     out_proj: compute.Linear,
     linear1: compute.Linear,
     linear2: compute.Linear,
@@ -74,9 +74,9 @@ const MhaBlock = struct {
     fn deinit(self: MhaBlock) void {
         self.norm1.deinit();
         self.norm2.deinit();
-        self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        if (self.qkv_proj) |l| l.deinit();
+        if (self.q_proj) |l| l.deinit();
+        if (self.kv_proj) |l| l.deinit();
         self.out_proj.deinit();
         self.linear1.deinit();
         self.linear2.deinit();
@@ -204,12 +204,12 @@ pub const Model = struct {
 
             var a1buf: [128]u8 = undefined;
             const a1_pre = std.fmt.bufPrint(&a1buf, "col_embedder.tf_col.blocks.{d}.multihead_attn1", .{i}) catch unreachable;
-            const attn1 = try loadMhaBlock(eng, &store, a1_pre, diag);
+            const attn1 = try loadMhaBlock(eng, &store, a1_pre, false, diag);
             errdefer attn1.deinit();
 
             var a2buf: [128]u8 = undefined;
             const a2_pre = std.fmt.bufPrint(&a2buf, "col_embedder.tf_col.blocks.{d}.multihead_attn2", .{i}) catch unreachable;
-            const attn2 = try loadMhaBlock(eng, &store, a2_pre, diag);
+            const attn2 = try loadMhaBlock(eng, &store, a2_pre, false, diag);
 
             col_blocks[i] = .{ .ind_vectors = ind_vectors, .attn1 = attn1, .attn2 = attn2 };
             col_loaded += 1;
@@ -229,7 +229,7 @@ pub const Model = struct {
         for (0..cfg.row_num_blocks) |i| {
             var rbuf: [128]u8 = undefined;
             const pre = std.fmt.bufPrint(&rbuf, "row_interactor.tf_row.blocks.{d}", .{i}) catch unreachable;
-            row_blocks[i] = try loadMhaBlock(eng, &store, pre, diag);
+            row_blocks[i] = try loadMhaBlock(eng, &store, pre, i < cfg.row_num_blocks - 1, diag);
             row_loaded += 1;
         }
 
@@ -247,7 +247,7 @@ pub const Model = struct {
         for (0..cfg.icl_num_blocks) |i| {
             var ibuf: [128]u8 = undefined;
             const pre = std.fmt.bufPrint(&ibuf, "icl_predictor.tf_icl.blocks.{d}", .{i}) catch unreachable;
-            icl_blocks[i] = try loadMhaBlock(eng, &store, pre, diag);
+            icl_blocks[i] = try loadMhaBlock(eng, &store, pre, false, diag);
             icl_loaded += 1;
         }
 
@@ -394,7 +394,7 @@ pub const Model = struct {
         // Run 3 ISAB blocks over batch=G, seq=T (attn1: ind[128] -> src[:n_train]; attn2: src[T] -> hidden[128])
         {
             const num_inds = self.cfg.col_num_inds;
-            const col_scratch = try MhaScratch.init(eng, G, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.col_nhead, E * self.cfg.ff_factor, diag);
+            const col_scratch = try MhaScratch.init(eng, G, @max(T, num_inds), @max(T, num_inds), num_inds, E, self.cfg.col_nhead, E * self.cfg.ff_factor, false, diag);
             defer col_scratch.deinit();
             col_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
             const ind_buf = try eng.allocF32Uninit(G * num_inds * E, diag);
@@ -473,7 +473,7 @@ pub const Model = struct {
         const row_repr = try eng.allocF32Uninit(T * D_icl, diag);
         defer row_repr.deinit();
         {
-            const row_scratch = try MhaScratch.init(eng, T, L_row, L_row, 0, E, self.cfg.row_nhead, E * self.cfg.ff_factor, diag);
+            const row_scratch = try MhaScratch.init(eng, T, L_row, L_row, 0, E, self.cfg.row_nhead, E * self.cfg.ff_factor, true, diag);
             defer row_scratch.deinit();
 
             // Blocks 0..row_num_blocks-2: full self-attention with RoPE
@@ -538,7 +538,7 @@ pub const Model = struct {
         }
 
         {
-            const icl_scratch = try MhaScratch.init(eng, 1, T, T, T, D_icl, self.cfg.icl_nhead, D_icl * self.cfg.ff_factor, diag);
+            const icl_scratch = try MhaScratch.init(eng, 1, T, T, T, D_icl, self.cfg.icl_nhead, D_icl * self.cfg.ff_factor, false, diag);
             defer icl_scratch.deinit();
             icl_scratch.ss_in.slice(f32)[0] = @log(@as(f32, @floatFromInt(@max(n_train, 1))));
             for (self.icl_blocks) |blk| {
@@ -742,6 +742,7 @@ pub fn predictRegression(
 const MhaScratch = struct {
     q_norm: metal.Buffer,
     kv_norm: metal.Buffer,
+    qkv_tmp: metal.Buffer,
     q: metal.Buffer,
     k: metal.Buffer,
     v: metal.Buffer,
@@ -756,20 +757,22 @@ const MhaScratch = struct {
     ss_q_hid: metal.Buffer,
     ss_q_out: metal.Buffer,
 
-    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, max_ss_lq: usize, E: usize, nhead: usize, d_ff: usize, diag: *metal.Diag) !MhaScratch {
+    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, max_ss_lq: usize, E: usize, nhead: usize, d_ff: usize, need_qkv3: bool, diag: *metal.Diag) !MhaScratch {
         const q_n = B * max_lq * E;
         const kv_n = B * max_lk * E;
         const ss_n = @max(@as(usize, 1), B * max_ss_lq);
+        const qkv_n = @max(if (need_qkv3) 3 * q_n else 0, 2 * kv_n);
         return .{
-            .q_norm = try eng.allocF32Uninit(q_n, diag),
-            .kv_norm = try eng.allocF32Uninit(kv_n, diag),
+            .q_norm = try eng.allocActUninit(q_n, diag),
+            .kv_norm = try eng.allocActUninit(kv_n, diag),
+            .qkv_tmp = try eng.allocF32Uninit(qkv_n, diag),
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
             .attn_out = try eng.allocF32Uninit(q_n, diag),
             .proj_out = try eng.allocF32Uninit(q_n, diag),
-            .ff_norm = try eng.allocF32Uninit(q_n, diag),
-            .ff_hid = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
+            .ff_norm = try eng.allocActUninit(q_n, diag),
+            .ff_hid = try eng.allocActUninit(B * max_lq * d_ff, diag),
             .ss_in = try eng.allocF32(1, diag),
             .ss_base_hid = try eng.allocF32Uninit(64, diag),
             .ss_base_out = try eng.allocF32Uninit(E, diag),
@@ -781,6 +784,7 @@ const MhaScratch = struct {
     fn deinit(self: MhaScratch) void {
         self.q_norm.deinit();
         self.kv_norm.deinit();
+        self.qkv_tmp.deinit();
         self.q.deinit();
         self.k.deinit();
         self.v.deinit();
@@ -818,22 +822,23 @@ fn runMhaBlock(
     const nq = B * Lq;
 
     // 1. Pre-norm
-    try eng.layerNorm(q_in, blk.norm1.w, blk.norm1.b, sc.q_norm, nq, E, 1e-5, diag);
+    try eng.layerNormAct(q_in, blk.norm1.w, blk.norm1.b, sc.q_norm, nq, E, 1e-5, diag);
 
-    // 2. Q, K, V projections
-    try eng.linear(sc.q_norm, blk.q_proj, sc.q, nq, false, diag);
+    // 2. Fused QKV / Q + KV projections
     if (kv_in_opt) |kv_in| {
         const nkv = B * Lk;
-        try eng.layerNorm(kv_in, blk.norm1.w, blk.norm1.b, sc.kv_norm, nkv, E, 1e-5, diag);
-        try eng.linear(sc.kv_norm, blk.k_proj, sc.k, nkv, false, diag);
-        try eng.linear(sc.kv_norm, blk.v_proj, sc.v, nkv, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, nq, false, diag);
+        try eng.layerNormAct(kv_in, blk.norm1.w, blk.norm1.b, sc.kv_norm, nkv, E, 1e-5, diag);
+        try eng.linearActIn(sc.kv_norm, blk.kv_proj.?, sc.qkv_tmp, nkv, false, diag);
+        try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, nkv, E, diag);
     } else if (k_limit > 0 and B == 1) {
         // Self-attention with train_size cut (ICL stage: B == 1, K/V only for first k_limit rows)
-        try eng.linear(sc.q_norm, blk.k_proj, sc.k, k_limit, false, diag);
-        try eng.linear(sc.q_norm, blk.v_proj, sc.v, k_limit, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.q_proj.?, sc.q, nq, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.kv_proj.?, sc.qkv_tmp, k_limit, false, diag);
+        try eng.splitKv(sc.qkv_tmp, sc.k, sc.v, k_limit, E, diag);
     } else {
-        try eng.linear(sc.q_norm, blk.k_proj, sc.k, nq, false, diag);
-        try eng.linear(sc.q_norm, blk.v_proj, sc.v, nq, false, diag);
+        try eng.linearActIn(sc.q_norm, blk.qkv_proj.?, sc.qkv_tmp, nq, false, diag);
+        try eng.splitQkv(sc.qkv_tmp, sc.q, sc.k, sc.v, nq, E, diag);
     }
 
     // 3. Optional RoPE (RowInteraction)
@@ -859,17 +864,16 @@ fn runMhaBlock(
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
     try eng.sdpaBatched(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
-    // 6. Output projection + residual
+    // 6. Output projection + fused residual add + pre-norm2
     try eng.linear(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
     if (out.ptr != q_in.ptr) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
-    try eng.addScaled(out, sc.proj_out, nq * E, 1.0, diag);
+    try eng.addLayerNormAct(out, sc.proj_out, blk.norm2.w, blk.norm2.b, sc.ff_norm, nq, E, 1e-5, diag);
 
-    // 7. Pre-norm FFN (Linear1 -> GELU -> Linear2) + residual
-    try eng.layerNorm(out, blk.norm2.w, blk.norm2.b, sc.ff_norm, nq, E, 1e-5, diag);
-    try eng.linearGelu(sc.ff_norm, blk.linear1, sc.ff_hid, nq, diag);
-    try eng.linear(sc.ff_hid, blk.linear2, out, nq, true, diag);
+    // 7. FFN (Linear1 -> fused GELU -> Linear2) + residual
+    try eng.linearActInOutGelu(sc.ff_norm, blk.linear1, sc.ff_hid, nq, diag);
+    try eng.linearActIn(sc.ff_hid, blk.linear2, out, nq, true, diag);
 }
 
 fn loadLn(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !LayerNormWeights {
@@ -883,12 +887,19 @@ fn loadLn(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag
     return .{ .w = w, .b = b };
 }
 
-fn loadSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !struct { q: compute.Linear, k: compute.Linear, v: compute.Linear } {
-    var wbuf: [160]u8 = undefined;
-    var bbuf: [160]u8 = undefined;
-    const wk = std.fmt.bufPrint(&wbuf, "{s}.attn.in_proj_weight", .{prefix}) catch unreachable;
-    const bk = std.fmt.bufPrint(&bbuf, "{s}.attn.in_proj_bias", .{prefix}) catch unreachable;
+const FusedQkv = struct {
+    qkv: ?compute.Linear = null,
+    q: ?compute.Linear = null,
+    kv: ?compute.Linear = null,
 
+    fn deinit(self: FusedQkv) void {
+        if (self.qkv) |l| l.deinit();
+        if (self.q) |l| l.deinit();
+        if (self.kv) |l| l.deinit();
+    }
+};
+
+fn loadFusedInProj(eng: *compute.Engine, store: *const st.Store, wk: []const u8, bk: []const u8, is_self_attn: bool, diag: *metal.Diag) !FusedQkv {
     const winfo = store.get(wk) orelse return error.TensorNotFound;
     const E = winfo.shape[1];
     if (winfo.shape[0] != 3 * E) return error.ShapeMismatch;
@@ -904,26 +915,45 @@ fn loadSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
         _ = try store.readF32Into(bk, full_b.?);
     }
 
-    var out: [3]compute.Linear = undefined;
-    var loaded: usize = 0;
-    errdefer for (out[0..loaded]) |l| l.deinit();
-
-    for (0..3) |s| {
-        const src_w = full_w[s * E * E .. (s + 1) * E * E];
-        const weight = try eng.makeWeightFromF32(src_w, E, E, diag);
-        errdefer weight.deinit();
-
+    if (is_self_attn) {
+        const w = try eng.makeWeightFromF32(full_w, 3 * E, E, diag);
+        errdefer w.deinit();
         var bias_buf: ?metal.Buffer = null;
         if (full_b) |fb| {
-            const bb = try eng.allocF32Uninit(E, diag);
-            @memcpy(bb.slice(f32)[0..E], fb[s * E .. (s + 1) * E]);
+            const bb = try eng.allocF32Uninit(3 * E, diag);
+            @memcpy(bb.slice(f32)[0 .. 3 * E], fb[0 .. 3 * E]);
             bias_buf = bb;
         }
-        out[s] = .{ .w = weight, .b = bias_buf };
-        loaded += 1;
+        return .{ .qkv = .{ .w = w, .b = bias_buf } };
     }
 
-    return .{ .q = out[0], .k = out[1], .v = out[2] };
+    const qw = try eng.makeWeightFromF32(full_w[0 .. E * E], E, E, diag);
+    errdefer qw.deinit();
+    var qb: ?metal.Buffer = null;
+    if (full_b) |fb| {
+        const bb = try eng.allocF32Uninit(E, diag);
+        @memcpy(bb.slice(f32)[0..E], fb[0..E]);
+        qb = bb;
+    }
+    errdefer if (qb) |b| b.deinit();
+
+    const kvw = try eng.makeWeightFromF32(full_w[E * E .. 3 * E * E], 2 * E, E, diag);
+    errdefer kvw.deinit();
+    var kvb: ?metal.Buffer = null;
+    if (full_b) |fb| {
+        const bb = try eng.allocF32Uninit(2 * E, diag);
+        @memcpy(bb.slice(f32)[0 .. 2 * E], fb[E .. 3 * E]);
+        kvb = bb;
+    }
+    return .{ .q = .{ .w = qw, .b = qb }, .kv = .{ .w = kvw, .b = kvb } };
+}
+
+fn loadSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, is_self_attn: bool, diag: *metal.Diag) !FusedQkv {
+    var wbuf: [160]u8 = undefined;
+    var bbuf: [160]u8 = undefined;
+    const wk = std.fmt.bufPrint(&wbuf, "{s}.attn.in_proj_weight", .{prefix}) catch unreachable;
+    const bk = std.fmt.bufPrint(&bbuf, "{s}.attn.in_proj_bias", .{prefix}) catch unreachable;
+    return loadFusedInProj(eng, store, wk, bk, is_self_attn, diag);
 }
 
 fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, diag: *metal.Diag) !Model {
@@ -1005,9 +1035,9 @@ fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, 
         var b3: [128]u8 = undefined;
         const ind_vectors = try eng.loadF32Tensor(store, std.fmt.bufPrint(&b1, "col_blocks.{d}.inducing_vectors", .{i}) catch unreachable, diag);
         errdefer ind_vectors.deinit();
-        const attn1 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b2, "col_blocks.{d}.tfm1", .{i}) catch unreachable, diag);
+        const attn1 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b2, "col_blocks.{d}.tfm1", .{i}) catch unreachable, false, diag);
         errdefer attn1.deinit();
-        const attn2 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b3, "col_blocks.{d}.tfm2", .{i}) catch unreachable, diag);
+        const attn2 = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b3, "col_blocks.{d}.tfm2", .{i}) catch unreachable, false, diag);
         col_blocks[i] = .{ .ind_vectors = ind_vectors, .attn1 = attn1, .attn2 = attn2 };
         col_loaded += 1;
     }
@@ -1025,7 +1055,7 @@ fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, 
     }
     for (0..cfg.row_num_blocks) |i| {
         var b1: [128]u8 = undefined;
-        row_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "row_blocks.{d}", .{i}) catch unreachable, diag);
+        row_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "row_blocks.{d}", .{i}) catch unreachable, i < cfg.row_num_blocks - 1, diag);
         row_loaded += 1;
     }
 
@@ -1042,7 +1072,7 @@ fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, 
     }
     for (0..cfg.icl_num_blocks) |i| {
         var b1: [128]u8 = undefined;
-        icl_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "icl_blocks.{d}", .{i}) catch unreachable, diag);
+        icl_blocks[i] = try loadNanoBlock(eng, store, std.fmt.bufPrint(&b1, "icl_blocks.{d}", .{i}) catch unreachable, false, diag);
         icl_loaded += 1;
     }
 
@@ -1071,45 +1101,15 @@ fn loadNano(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, 
     };
 }
 
-fn loadNanoSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !struct { q: compute.Linear, k: compute.Linear, v: compute.Linear } {
+fn loadNanoSplitQkv(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, is_self_attn: bool, diag: *metal.Diag) !FusedQkv {
     var wbuf: [160]u8 = undefined;
     var bbuf: [160]u8 = undefined;
     const wk = std.fmt.bufPrint(&wbuf, "{s}.in_proj_weight", .{prefix}) catch unreachable;
     const bk = std.fmt.bufPrint(&bbuf, "{s}.in_proj_bias", .{prefix}) catch unreachable;
-    const winfo = store.get(wk) orelse return error.TensorNotFound;
-    const E = winfo.shape[1];
-    if (winfo.shape[0] != 3 * E) return error.ShapeMismatch;
-
-    const full_w = try std.heap.smp_allocator.alloc(f32, 3 * E * E);
-    defer std.heap.smp_allocator.free(full_w);
-    _ = try store.readF32Into(wk, full_w);
-
-    var full_b: ?[]f32 = null;
-    defer if (full_b) |fb| std.heap.smp_allocator.free(fb);
-    if (store.has(bk)) {
-        full_b = try std.heap.smp_allocator.alloc(f32, 3 * E);
-        _ = try store.readF32Into(bk, full_b.?);
-    }
-
-    var out: [3]compute.Linear = undefined;
-    var loaded: usize = 0;
-    errdefer for (out[0..loaded]) |l| l.deinit();
-    for (0..3) |s| {
-        const weight = try eng.makeWeightFromF32(full_w[s * E * E .. (s + 1) * E * E], E, E, diag);
-        errdefer weight.deinit();
-        var bias_buf: ?metal.Buffer = null;
-        if (full_b) |fb| {
-            const bb = try eng.allocF32Uninit(E, diag);
-            @memcpy(bb.slice(f32)[0..E], fb[s * E .. (s + 1) * E]);
-            bias_buf = bb;
-        }
-        out[s] = .{ .w = weight, .b = bias_buf };
-        loaded += 1;
-    }
-    return .{ .q = out[0], .k = out[1], .v = out[2] };
+    return loadFusedInProj(eng, store, wk, bk, is_self_attn, diag);
 }
 
-fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !MhaBlock {
+fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, is_self_attn: bool, diag: *metal.Diag) !MhaBlock {
     var k1: [160]u8 = undefined;
     var k2: [160]u8 = undefined;
 
@@ -1118,12 +1118,8 @@ fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u
     const norm2 = try loadLn(eng, store, std.fmt.bufPrint(&k1, "{s}.ln_mlp", .{prefix}) catch unreachable, diag);
     errdefer norm2.deinit();
 
-    const qkv = try loadNanoSplitQkv(eng, store, prefix, diag);
-    errdefer {
-        qkv.q.deinit();
-        qkv.k.deinit();
-        qkv.v.deinit();
-    }
+    const qkv = try loadNanoSplitQkv(eng, store, prefix, is_self_attn, diag);
+    errdefer qkv.deinit();
 
     const out_proj = try eng.loadLinear(
         store,
@@ -1185,9 +1181,9 @@ fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u
     return .{
         .norm1 = norm1,
         .norm2 = norm2,
+        .qkv_proj = qkv.qkv,
         .q_proj = qkv.q,
-        .k_proj = qkv.k,
-        .v_proj = qkv.v,
+        .kv_proj = qkv.kv,
         .out_proj = out_proj,
         .linear1 = linear1,
         .linear2 = linear2,
@@ -1195,7 +1191,7 @@ fn loadNanoBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u
     };
 }
 
-fn loadMhaBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !MhaBlock {
+fn loadMhaBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, is_self_attn: bool, diag: *metal.Diag) !MhaBlock {
     var k1: [160]u8 = undefined;
     var k2: [160]u8 = undefined;
 
@@ -1204,12 +1200,8 @@ fn loadMhaBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
     const norm2 = try loadLn(eng, store, std.fmt.bufPrint(&k1, "{s}.norm2", .{prefix}) catch unreachable, diag);
     errdefer norm2.deinit();
 
-    const qkv = try loadSplitQkv(eng, store, prefix, diag);
-    errdefer {
-        qkv.q.deinit();
-        qkv.k.deinit();
-        qkv.v.deinit();
-    }
+    const qkv = try loadSplitQkv(eng, store, prefix, is_self_attn, diag);
+    errdefer qkv.deinit();
 
     const out_proj = try eng.loadLinear(
         store,
@@ -1271,9 +1263,9 @@ fn loadMhaBlock(eng: *compute.Engine, store: *const st.Store, prefix: []const u8
     return .{
         .norm1 = norm1,
         .norm2 = norm2,
+        .qkv_proj = qkv.qkv,
         .q_proj = qkv.q,
-        .k_proj = qkv.k,
-        .v_proj = qkv.v,
+        .kv_proj = qkv.kv,
         .out_proj = out_proj,
         .linear1 = linear1,
         .linear2 = linear2,

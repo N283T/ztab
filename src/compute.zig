@@ -69,6 +69,8 @@ pub const Concat3dParams = extern struct { B: u32, La: u32, Lb: u32, D: u32 };
 pub const KumoColParams = extern struct { R: u32, C: u32, K: u32, n_train: u32, D: u32 };
 pub const LogScaleParams = extern struct { BL: u32, H: u32, D: u32, log_k: f32, has_gate: u32 };
 pub const CausiloEmbPostParams = extern struct { R: u32, C: u32, W: u32, n_train: u32 };
+pub const SplitQkvParams = extern struct { M: u32, D: u32 };
+pub const SwigluSplitParams = extern struct { rows: u32, d_ff: u32 };
 
 // ============================================================================
 // Optional macOS Accelerate AMX (`cblas_sgemm`) dynamic loader
@@ -246,10 +248,27 @@ pub const Engine = struct {
     // Cached Metal pipelines
     p_gemm_f32: metal.Pipeline = .{},
     p_gemm_f16: metal.Pipeline = .{},
+    p_gemm_f16_x16_y32: metal.Pipeline = .{},
+    p_gemm_f16_x16_y16: metal.Pipeline = .{},
+    p_gemm_f16_x32_y16: metal.Pipeline = .{},
     p_gemm_bf16: metal.Pipeline = .{},
     p_gemm_q8: metal.Pipeline = .{},
     p_layer_norm: metal.Pipeline = .{},
+    p_layer_norm_warp: metal.Pipeline = .{},
+    p_layer_norm_f16: metal.Pipeline = .{},
+    p_layer_norm_warp_f16: metal.Pipeline = .{},
+    p_add_layer_norm: metal.Pipeline = .{},
+    p_add_layer_norm_warp: metal.Pipeline = .{},
+    p_add_layer_norm_f16: metal.Pipeline = .{},
+    p_add_layer_norm_warp_f16: metal.Pipeline = .{},
     p_rms_norm: metal.Pipeline = .{},
+    p_rms_norm_warp: metal.Pipeline = .{},
+    p_rms_norm_f16: metal.Pipeline = .{},
+    p_rms_norm_warp_f16: metal.Pipeline = .{},
+    p_add_rms_norm: metal.Pipeline = .{},
+    p_add_rms_norm_warp: metal.Pipeline = .{},
+    p_add_rms_norm_f16: metal.Pipeline = .{},
+    p_add_rms_norm_warp_f16: metal.Pipeline = .{},
     p_gelu: metal.Pipeline = .{},
     p_silu: metal.Pipeline = .{},
     p_relu: metal.Pipeline = .{},
@@ -275,6 +294,10 @@ pub const Engine = struct {
     p_scatter_kumo_col: metal.Pipeline = .{},
     p_log_scale_apply: metal.Pipeline = .{},
     p_causilo_emb_post: metal.Pipeline = .{},
+    p_split_qkv: metal.Pipeline = .{},
+    p_split_kv: metal.Pipeline = .{},
+    p_swiglu_split_mul_f32: metal.Pipeline = .{},
+    p_swiglu_split_mul_f16: metal.Pipeline = .{},
 
     // Active batched Metal command buffer (null when idle or on CPU)
     active_cb: ?metal.CommandBuffer = null,
@@ -309,10 +332,27 @@ pub const Engine = struct {
         if (!dev.is_cpu) {
             eng.p_gemm_f32 = try eng.dev.pipeline("gemm_f32_nt", diag);
             eng.p_gemm_f16 = try eng.dev.pipeline("gemm_f16_nt", diag);
+            eng.p_gemm_f16_x16_y32 = try eng.dev.pipeline("gemm_f16_x16_y32_nt", diag);
+            eng.p_gemm_f16_x16_y16 = try eng.dev.pipeline("gemm_f16_x16_y16_nt", diag);
+            eng.p_gemm_f16_x32_y16 = try eng.dev.pipeline("gemm_f16_x32_y16_nt", diag);
             eng.p_gemm_bf16 = try eng.dev.pipeline("gemm_bf16_nt", diag);
             eng.p_gemm_q8 = try eng.dev.pipeline("gemm_q8_nt", diag);
             eng.p_layer_norm = try eng.dev.pipeline("layer_norm", diag);
+            eng.p_layer_norm_warp = try eng.dev.pipeline("layer_norm_warp", diag);
+            eng.p_layer_norm_f16 = try eng.dev.pipeline("layer_norm_f16", diag);
+            eng.p_layer_norm_warp_f16 = try eng.dev.pipeline("layer_norm_warp_f16", diag);
+            eng.p_add_layer_norm = try eng.dev.pipeline("add_layer_norm", diag);
+            eng.p_add_layer_norm_warp = try eng.dev.pipeline("add_layer_norm_warp", diag);
+            eng.p_add_layer_norm_f16 = try eng.dev.pipeline("add_layer_norm_f16", diag);
+            eng.p_add_layer_norm_warp_f16 = try eng.dev.pipeline("add_layer_norm_warp_f16", diag);
             eng.p_rms_norm = try eng.dev.pipeline("rms_norm", diag);
+            eng.p_rms_norm_warp = try eng.dev.pipeline("rms_norm_warp", diag);
+            eng.p_rms_norm_f16 = try eng.dev.pipeline("rms_norm_f16", diag);
+            eng.p_rms_norm_warp_f16 = try eng.dev.pipeline("rms_norm_warp_f16", diag);
+            eng.p_add_rms_norm = try eng.dev.pipeline("add_rms_norm", diag);
+            eng.p_add_rms_norm_warp = try eng.dev.pipeline("add_rms_norm_warp", diag);
+            eng.p_add_rms_norm_f16 = try eng.dev.pipeline("add_rms_norm_f16", diag);
+            eng.p_add_rms_norm_warp_f16 = try eng.dev.pipeline("add_rms_norm_warp_f16", diag);
             eng.p_gelu = try eng.dev.pipeline("gelu_inplace", diag);
             eng.p_silu = try eng.dev.pipeline("silu_inplace", diag);
             eng.p_relu = try eng.dev.pipeline("relu_inplace", diag);
@@ -338,6 +378,10 @@ pub const Engine = struct {
             eng.p_scatter_kumo_col = try eng.dev.pipeline("scatter_kumo_col", diag);
             eng.p_log_scale_apply = try eng.dev.pipeline("log_scale_apply", diag);
             eng.p_causilo_emb_post = try eng.dev.pipeline("causilo_emb_post", diag);
+            eng.p_split_qkv = try eng.dev.pipeline("split_qkv", diag);
+            eng.p_split_kv = try eng.dev.pipeline("split_kv", diag);
+            eng.p_swiglu_split_mul_f32 = try eng.dev.pipeline("swiglu_split_mul_f32", diag);
+            eng.p_swiglu_split_mul_f16 = try eng.dev.pipeline("swiglu_split_mul_f16", diag);
         }
 
         return eng;
@@ -347,10 +391,27 @@ pub const Engine = struct {
         self.flushNoFail();
         self.p_gemm_f32.deinit();
         self.p_gemm_f16.deinit();
+        self.p_gemm_f16_x16_y32.deinit();
+        self.p_gemm_f16_x16_y16.deinit();
+        self.p_gemm_f16_x32_y16.deinit();
         self.p_gemm_bf16.deinit();
         self.p_gemm_q8.deinit();
         self.p_layer_norm.deinit();
+        self.p_layer_norm_warp.deinit();
+        self.p_layer_norm_f16.deinit();
+        self.p_layer_norm_warp_f16.deinit();
+        self.p_add_layer_norm.deinit();
+        self.p_add_layer_norm_warp.deinit();
+        self.p_add_layer_norm_f16.deinit();
+        self.p_add_layer_norm_warp_f16.deinit();
         self.p_rms_norm.deinit();
+        self.p_rms_norm_warp.deinit();
+        self.p_rms_norm_f16.deinit();
+        self.p_rms_norm_warp_f16.deinit();
+        self.p_add_rms_norm.deinit();
+        self.p_add_rms_norm_warp.deinit();
+        self.p_add_rms_norm_f16.deinit();
+        self.p_add_rms_norm_warp_f16.deinit();
         self.p_gelu.deinit();
         self.p_silu.deinit();
         self.p_relu.deinit();
@@ -376,6 +437,10 @@ pub const Engine = struct {
         self.p_scatter_kumo_col.deinit();
         self.p_log_scale_apply.deinit();
         self.p_causilo_emb_post.deinit();
+        self.p_split_qkv.deinit();
+        self.p_split_kv.deinit();
+        self.p_swiglu_split_mul_f32.deinit();
+        self.p_swiglu_split_mul_f16.deinit();
         self.dummy_buf.deinit();
         self.pool.destroy();
         self.dev.deinit();
@@ -558,12 +623,23 @@ pub const Engine = struct {
         return self.gemmEx(x, w, bias, y, M, accumulate, false, diag);
     }
 
-    pub fn gemmEx(
+    pub fn useActF16(self: *const Engine) bool {
+        return !self.dev.is_cpu and self.precision == .f16;
+    }
+
+    pub fn allocActUninit(self: *Engine, count: usize, diag: *metal.Diag) !metal.Buffer {
+        const bytes = if (self.useActF16()) count * @sizeOf(u16) else count * @sizeOf(f32);
+        return self.dev.bufferUninit(bytes, diag);
+    }
+
+    pub fn gemmAmp(
         self: *Engine,
         x: metal.Buffer,
+        x_f16: bool,
         w: Weight,
         bias: ?metal.Buffer,
         y: metal.Buffer,
+        y_f16: bool,
         M: usize,
         accumulate: bool,
         apply_gelu: bool,
@@ -573,6 +649,7 @@ pub const Engine = struct {
         const N = w.rows;
         const K = w.cols;
         if (self.dev.is_cpu) {
+            std.debug.assert(!x_f16 and !y_f16);
             self.cpuGemm(x.slice(f32)[0 .. M * K], w, if (bias) |b| b.slice(f32)[0..N] else null, y.slice(f32)[0 .. M * N], M, N, K, accumulate);
             if (apply_gelu) try self.geluInplace(y, M * N, diag);
             return;
@@ -603,11 +680,13 @@ pub const Engine = struct {
                 .K = @intCast(K),
                 .has_bias = has_bias,
             };
-            enc.setPipeline(switch (w.dtype) {
-                .f16 => self.p_gemm_f16,
-                .bf16 => self.p_gemm_bf16,
-                else => self.p_gemm_f32,
-            });
+            const pipe = if (w.dtype == .f16)
+                if (x_f16 and y_f16) self.p_gemm_f16_x16_y16 else if (x_f16) self.p_gemm_f16_x16_y32 else if (y_f16) self.p_gemm_f16_x32_y16 else self.p_gemm_f16
+            else if (w.dtype == .bf16)
+                self.p_gemm_bf16
+            else
+                self.p_gemm_f32;
+            enc.setPipeline(pipe);
             enc.setBuffer(x, 0, 0);
             enc.setBuffer(w.buf, 0, 1);
             enc.setBuffer(bias orelse self.dummy_buf, 0, 2);
@@ -620,12 +699,46 @@ pub const Engine = struct {
         );
     }
 
+    pub fn gemmEx(
+        self: *Engine,
+        x: metal.Buffer,
+        w: Weight,
+        bias: ?metal.Buffer,
+        y: metal.Buffer,
+        M: usize,
+        accumulate: bool,
+        apply_gelu: bool,
+        diag: *metal.Diag,
+    ) !void {
+        return self.gemmAmp(x, false, w, bias, y, false, M, accumulate, apply_gelu, diag);
+    }
+
     pub fn linear(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, accumulate: bool, diag: *metal.Diag) !void {
         return self.gemm(x, lin.w, lin.b, y, M, accumulate, diag);
     }
 
     pub fn linearGelu(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, diag: *metal.Diag) !void {
         return self.gemmEx(x, lin.w, lin.b, y, M, false, true, diag);
+    }
+
+    pub fn linearActIn(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, accumulate: bool, diag: *metal.Diag) !void {
+        const use_h = self.useActF16() and lin.w.dtype == .f16;
+        return self.gemmAmp(x, use_h, lin.w, lin.b, y, false, M, accumulate, false, diag);
+    }
+
+    pub fn linearActInOut(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, diag: *metal.Diag) !void {
+        const use_h = self.useActF16() and lin.w.dtype == .f16;
+        return self.gemmAmp(x, use_h, lin.w, lin.b, y, use_h, M, false, false, diag);
+    }
+
+    pub fn linearActInOutGelu(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, diag: *metal.Diag) !void {
+        const use_h = self.useActF16() and lin.w.dtype == .f16;
+        return self.gemmAmp(x, use_h, lin.w, lin.b, y, use_h, M, false, true, diag);
+    }
+
+    pub fn linearActOutGelu(self: *Engine, x: metal.Buffer, lin: Linear, y: metal.Buffer, M: usize, diag: *metal.Diag) !void {
+        const use_h = self.useActF16() and lin.w.dtype == .f16;
+        return self.gemmAmp(x, false, lin.w, lin.b, y, use_h, M, false, true, diag);
     }
 
     pub fn layerNorm(
@@ -639,8 +752,58 @@ pub const Engine = struct {
         eps: f32,
         diag: *metal.Diag,
     ) !void {
+        return self.layerNormImpl(x, null, w, b, y, rows, dim, eps, false, diag);
+    }
+
+    pub fn layerNormAct(
+        self: *Engine,
+        x: metal.Buffer,
+        w: ?metal.Buffer,
+        b: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        return self.layerNormImpl(x, null, w, b, y, rows, dim, eps, self.useActF16(), diag);
+    }
+
+    pub fn addLayerNormAct(
+        self: *Engine,
+        x: metal.Buffer,
+        delta: metal.Buffer,
+        w: ?metal.Buffer,
+        b: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        return self.layerNormImpl(x, delta, w, b, y, rows, dim, eps, self.useActF16(), diag);
+    }
+
+    fn layerNormImpl(
+        self: *Engine,
+        x: metal.Buffer,
+        delta: ?metal.Buffer,
+        w: ?metal.Buffer,
+        b: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out_f16: bool,
+        diag: *metal.Diag,
+    ) !void {
         if (rows == 0) return;
         if (self.dev.is_cpu) {
+            if (delta) |d_buf| {
+                const xs = x.slice(f32);
+                const ds = d_buf.slice(f32);
+                for (0..rows * dim) |i| xs[i] += ds[i];
+            }
             const xs = x.slice(f32);
             const ys = y.slice(f32);
             const ws = if (w) |wb| wb.slice(f32) else null;
@@ -674,13 +837,30 @@ pub const Engine = struct {
         const enc = try self.ensureEncoder(diag);
         const flags: u32 = (@as(u32, if (w != null) 1 else 0)) | (@as(u32, if (b != null) 2 else 0));
         const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = flags };
-        enc.setPipeline(self.p_layer_norm);
-        enc.setBuffer(x, 0, 0);
-        enc.setBuffer(w orelse self.dummy_buf, 0, 1);
-        enc.setBuffer(b orelse self.dummy_buf, 0, 2);
-        enc.setBuffer(y, 0, 3);
-        enc.setValue(params, 4);
-        enc.dispatchGroups(.{ .width = rows }, .{ .width = 128 });
+        const use_warp = dim <= 256;
+        if (delta) |d_buf| {
+            enc.setPipeline(if (out_f16)
+                (if (use_warp) self.p_add_layer_norm_warp_f16 else self.p_add_layer_norm_f16)
+            else
+                (if (use_warp) self.p_add_layer_norm_warp else self.p_add_layer_norm));
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(d_buf, 0, 1);
+            enc.setBuffer(w orelse self.dummy_buf, 0, 2);
+            enc.setBuffer(b orelse self.dummy_buf, 0, 3);
+            enc.setBuffer(y, 0, 4);
+            enc.setValue(params, 5);
+        } else {
+            enc.setPipeline(if (out_f16)
+                (if (use_warp) self.p_layer_norm_warp_f16 else self.p_layer_norm_f16)
+            else
+                (if (use_warp) self.p_layer_norm_warp else self.p_layer_norm));
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w orelse self.dummy_buf, 0, 1);
+            enc.setBuffer(b orelse self.dummy_buf, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            enc.setValue(params, 4);
+        }
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = if (use_warp) 32 else 128 });
     }
 
     pub fn rmsNorm(
@@ -693,7 +873,34 @@ pub const Engine = struct {
         eps: f32,
         diag: *metal.Diag,
     ) !void {
-        return self.rmsNormClamp(x, w, y, rows, dim, eps, false, diag);
+        return self.rmsNormImpl(x, null, w, y, rows, dim, eps, false, false, diag);
+    }
+
+    pub fn rmsNormAct(
+        self: *Engine,
+        x: metal.Buffer,
+        w: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        return self.rmsNormImpl(x, null, w, y, rows, dim, eps, false, self.useActF16(), diag);
+    }
+
+    pub fn addRmsNormAct(
+        self: *Engine,
+        x: metal.Buffer,
+        delta: metal.Buffer,
+        w: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        diag: *metal.Diag,
+    ) !void {
+        return self.rmsNormImpl(x, delta, w, y, rows, dim, eps, false, self.useActF16(), diag);
     }
 
     pub fn rmsNormClamp(
@@ -707,8 +914,29 @@ pub const Engine = struct {
         clamp_eps: bool,
         diag: *metal.Diag,
     ) !void {
+        return self.rmsNormImpl(x, null, w, y, rows, dim, eps, clamp_eps, false, diag);
+    }
+
+    fn rmsNormImpl(
+        self: *Engine,
+        x: metal.Buffer,
+        delta: ?metal.Buffer,
+        w: ?metal.Buffer,
+        y: metal.Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        clamp_eps: bool,
+        out_f16: bool,
+        diag: *metal.Diag,
+    ) !void {
         if (rows == 0) return;
         if (self.dev.is_cpu) {
+            if (delta) |d_buf| {
+                const xs = x.slice(f32);
+                const ds = d_buf.slice(f32);
+                for (0..rows * dim) |i| xs[i] += ds[i];
+            }
             const xs = x.slice(f32);
             const ys = y.slice(f32);
             const ws = if (w) |wb| wb.slice(f32) else null;
@@ -735,12 +963,28 @@ pub const Engine = struct {
         const enc = try self.ensureEncoder(diag);
         const flags: u32 = (@as(u32, if (w != null) 1 else 0)) | (@as(u32, if (clamp_eps) 2 else 0));
         const params: NormParams = .{ .rows = @intCast(rows), .dim = @intCast(dim), .eps = eps, .flags = flags };
-        enc.setPipeline(self.p_rms_norm);
-        enc.setBuffer(x, 0, 0);
-        enc.setBuffer(w orelse self.dummy_buf, 0, 1);
-        enc.setBuffer(y, 0, 2);
-        enc.setValue(params, 3);
-        enc.dispatchGroups(.{ .width = rows }, .{ .width = 128 });
+        const use_warp = dim <= 256;
+        if (delta) |d_buf| {
+            enc.setPipeline(if (out_f16)
+                (if (use_warp) self.p_add_rms_norm_warp_f16 else self.p_add_rms_norm_f16)
+            else
+                (if (use_warp) self.p_add_rms_norm_warp else self.p_add_rms_norm));
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(d_buf, 0, 1);
+            enc.setBuffer(w orelse self.dummy_buf, 0, 2);
+            enc.setBuffer(y, 0, 3);
+            enc.setValue(params, 4);
+        } else {
+            enc.setPipeline(if (out_f16)
+                (if (use_warp) self.p_rms_norm_warp_f16 else self.p_rms_norm_f16)
+            else
+                (if (use_warp) self.p_rms_norm_warp else self.p_rms_norm));
+            enc.setBuffer(x, 0, 0);
+            enc.setBuffer(w orelse self.dummy_buf, 0, 1);
+            enc.setBuffer(y, 0, 2);
+            enc.setValue(params, 3);
+        }
+        enc.dispatchGroups(.{ .width = rows }, .{ .width = if (use_warp) 32 else 128 });
     }
 
     pub fn geluInplace(self: *Engine, x: metal.Buffer, n: usize, diag: *metal.Diag) !void {
@@ -1293,6 +1537,79 @@ pub const Engine = struct {
             .W = @intCast(W),
             .n_train = @intCast(n_train),
         }, 4);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    pub fn splitQkv(self: *Engine, qkv: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, M: usize, D: usize, diag: *metal.Diag) !void {
+        const total = M * D;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = qkv.slice(f32);
+            const qd = q.slice(f32);
+            const kd = k.slice(f32);
+            const vd = v.slice(f32);
+            for (0..M) |r| {
+                const base = r * 3 * D;
+                @memcpy(qd[r * D .. (r + 1) * D], s[base .. base + D]);
+                @memcpy(kd[r * D .. (r + 1) * D], s[base + D .. base + 2 * D]);
+                @memcpy(vd[r * D .. (r + 1) * D], s[base + 2 * D .. base + 3 * D]);
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_split_qkv);
+        enc.setBuffer(qkv, 0, 0);
+        enc.setBuffer(q, 0, 1);
+        enc.setBuffer(k, 0, 2);
+        enc.setBuffer(v, 0, 3);
+        enc.setValue(SplitQkvParams{ .M = @intCast(M), .D = @intCast(D) }, 4);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    pub fn splitKv(self: *Engine, kv: metal.Buffer, k: metal.Buffer, v: metal.Buffer, M: usize, D: usize, diag: *metal.Diag) !void {
+        const total = M * D;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = kv.slice(f32);
+            const kd = k.slice(f32);
+            const vd = v.slice(f32);
+            for (0..M) |r| {
+                const base = r * 2 * D;
+                @memcpy(kd[r * D .. (r + 1) * D], s[base .. base + D]);
+                @memcpy(vd[r * D .. (r + 1) * D], s[base + D .. base + 2 * D]);
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(self.p_split_kv);
+        enc.setBuffer(kv, 0, 0);
+        enc.setBuffer(k, 0, 1);
+        enc.setBuffer(v, 0, 2);
+        enc.setValue(SplitQkvParams{ .M = @intCast(M), .D = @intCast(D) }, 3);
+        enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
+    }
+
+    pub fn swigluSplitMulAct(self: *Engine, gv: metal.Buffer, out: metal.Buffer, rows: usize, d_ff: usize, diag: *metal.Diag) !void {
+        const total = rows * d_ff;
+        if (total == 0) return;
+        if (self.dev.is_cpu) {
+            const s = gv.slice(f32);
+            const d = out.slice(f32);
+            for (0..rows) |r| {
+                const base = r * 2 * d_ff;
+                for (0..d_ff) |j| {
+                    const g = s[base + j];
+                    const v = s[base + d_ff + j];
+                    d[r * d_ff + j] = (g / (1.0 + @exp(-g))) * v;
+                }
+            }
+            return;
+        }
+        const enc = try self.ensureEncoder(diag);
+        enc.setPipeline(if (self.useActF16()) self.p_swiglu_split_mul_f16 else self.p_swiglu_split_mul_f32);
+        enc.setBuffer(gv, 0, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setValue(SwigluSplitParams{ .rows = @intCast(rows), .d_ff = @intCast(d_ff) }, 2);
         enc.dispatchThreads(.{ .width = total }, .{ .width = 256 });
     }
 
@@ -2000,4 +2317,164 @@ test "Engine GEMM, LayerNorm, GELU, RoPE, SDPA Metal vs CPU parity" {
     try gpu.causiloEmbPost(ef_g, enm_g, eme_g, eye_g, eR, eC, eW, eNtr, &diag);
     try gpu.sync(&diag);
     for (0..eR * eC * eW) |i| try std.testing.expect(@abs(ef_c.slice(f32)[i] - ef_g.slice(f32)[i]) < 1e-6);
+
+    // 11. Warp norms (dim=32, 192, 256), fused Add+Norm, FP16 AMP FFN, splitQkv/splitKv, swigluSplitMulAct
+    inline for ([_]usize{ 32, 192, 256 }) |nd| {
+        const nr: usize = 5;
+        const nx_c = try cpu.allocF32(nr * nd, &diag);
+        defer nx_c.deinit();
+        const nx_g = try gpu.allocF32(nr * nd, &diag);
+        defer nx_g.deinit();
+        const nd_c = try cpu.allocF32(nr * nd, &diag);
+        defer nd_c.deinit();
+        const nd_g = try gpu.allocF32(nr * nd, &diag);
+        defer nd_g.deinit();
+        const nw_c = try cpu.allocF32(nd, &diag);
+        defer nw_c.deinit();
+        const nw_g = try gpu.allocF32(nd, &diag);
+        defer nw_g.deinit();
+        const nb_c = try cpu.allocF32(nd, &diag);
+        defer nb_c.deinit();
+        const nb_g = try gpu.allocF32(nd, &diag);
+        defer nb_g.deinit();
+        const ny_c = try cpu.allocF32(nr * nd, &diag);
+        defer ny_c.deinit();
+        const ny_g = try gpu.allocF32(nr * nd, &diag);
+        defer ny_g.deinit();
+        for (0..nr * nd) |i| {
+            const v = (rand.float(f32) - 0.5) * 2.0;
+            const d = (rand.float(f32) - 0.5) * 0.5;
+            nx_c.slice(f32)[i] = v;
+            nx_g.slice(f32)[i] = v;
+            nd_c.slice(f32)[i] = d;
+            nd_g.slice(f32)[i] = d;
+        }
+        for (0..nd) |i| {
+            const wv = 0.5 + rand.float(f32);
+            const bv = (rand.float(f32) - 0.5) * 0.2;
+            nw_c.slice(f32)[i] = wv;
+            nw_g.slice(f32)[i] = wv;
+            nb_c.slice(f32)[i] = bv;
+            nb_g.slice(f32)[i] = bv;
+        }
+        try cpu.addRmsNormAct(nx_c, nd_c, nw_c, ny_c, nr, nd, 1e-5, &diag);
+        try gpu.addRmsNormAct(nx_g, nd_g, nw_g, ny_g, nr, nd, 1e-5, &diag);
+        try gpu.sync(&diag);
+        for (0..nr * nd) |i| try std.testing.expect(@abs(ny_c.slice(f32)[i] - ny_g.slice(f32)[i]) < 1e-5);
+        for (0..nr * nd) |i| try std.testing.expect(@abs(nx_c.slice(f32)[i] - nx_g.slice(f32)[i]) < 1e-5);
+
+        try cpu.addLayerNormAct(nx_c, nd_c, nw_c, nb_c, ny_c, nr, nd, 1e-5, &diag);
+        try gpu.addLayerNormAct(nx_g, nd_g, nw_g, nb_g, ny_g, nr, nd, 1e-5, &diag);
+        try gpu.sync(&diag);
+        for (0..nr * nd) |i| try std.testing.expect(@abs(ny_c.slice(f32)[i] - ny_g.slice(f32)[i]) < 1e-5);
+    }
+
+    // FP16 AMP FFN: addRmsNormAct -> linearActInOutGelu -> linearActIn (accum)
+    const aM: usize = 33;
+    const aD: usize = 64;
+    const aF: usize = 128;
+    const ax_c = try cpu.allocF32(aM * aD, &diag);
+    defer ax_c.deinit();
+    const ax_h = try gpu_f16.allocF32(aM * aD, &diag);
+    defer ax_h.deinit();
+    const ad_c = try cpu.allocF32(aM * aD, &diag);
+    defer ad_c.deinit();
+    const ad_h = try gpu_f16.allocF32(aM * aD, &diag);
+    defer ad_h.deinit();
+    const aw1 = try std.testing.allocator.alloc(f32, aF * aD);
+    defer std.testing.allocator.free(aw1);
+    const aw2 = try std.testing.allocator.alloc(f32, aD * aF);
+    defer std.testing.allocator.free(aw2);
+    for (0..aM * aD) |i| {
+        const v = (rand.float(f32) - 0.5) * 1.5;
+        const d = (rand.float(f32) - 0.5) * 0.5;
+        ax_c.slice(f32)[i] = v;
+        ax_h.slice(f32)[i] = v;
+        ad_c.slice(f32)[i] = d;
+        ad_h.slice(f32)[i] = d;
+    }
+    for (aw1) |*v| v.* = (rand.float(f32) - 0.5) * 0.3;
+    for (aw2) |*v| v.* = (rand.float(f32) - 0.5) * 0.3;
+    const lw1_c = try cpu.makeWeightFromF32(aw1, aF, aD, &diag);
+    defer lw1_c.deinit();
+    const lw1_h = try gpu_f16.makeWeightFromF32(aw1, aF, aD, &diag);
+    defer lw1_h.deinit();
+    const lw2_c = try cpu.makeWeightFromF32(aw2, aD, aF, &diag);
+    defer lw2_c.deinit();
+    const lw2_h = try gpu_f16.makeWeightFromF32(aw2, aD, aF, &diag);
+    defer lw2_h.deinit();
+    const an_c = try cpu.allocActUninit(aM * aD, &diag);
+    defer an_c.deinit();
+    const an_h = try gpu_f16.allocActUninit(aM * aD, &diag);
+    defer an_h.deinit();
+    const ah_c = try cpu.allocActUninit(aM * aF, &diag);
+    defer ah_c.deinit();
+    const ah_h = try gpu_f16.allocActUninit(aM * aF, &diag);
+    defer ah_h.deinit();
+    try cpu.addRmsNormAct(ax_c, ad_c, null, an_c, aM, aD, 1e-5, &diag);
+    try cpu.linearActInOutGelu(an_c, .{ .w = lw1_c }, ah_c, aM, &diag);
+    try cpu.linearActIn(ah_c, .{ .w = lw2_c }, ax_c, aM, true, &diag);
+    try gpu_f16.addRmsNormAct(ax_h, ad_h, null, an_h, aM, aD, 1e-5, &diag);
+    try gpu_f16.linearActInOutGelu(an_h, .{ .w = lw1_h }, ah_h, aM, &diag);
+    try gpu_f16.linearActIn(ah_h, .{ .w = lw2_h }, ax_h, aM, true, &diag);
+    try gpu_f16.sync(&diag);
+    var amp_num: f64 = 0;
+    var amp_den: f64 = 0;
+    for (0..aM * aD) |i| {
+        const ref: f64 = ax_c.slice(f32)[i];
+        const d = ref - @as(f64, ax_h.slice(f32)[i]);
+        amp_num += d * d;
+        amp_den += ref * ref;
+    }
+    try std.testing.expect(@sqrt(amp_num / (amp_den + 1e-30)) < 5e-3);
+
+    // splitQkv / splitKv / swigluSplitMulAct
+    const sqM: usize = 5;
+    const sqD: usize = 16;
+    const sqkv_c = try cpu.allocF32(sqM * 3 * sqD, &diag);
+    defer sqkv_c.deinit();
+    const sqkv_g = try gpu.allocF32(sqM * 3 * sqD, &diag);
+    defer sqkv_g.deinit();
+    const sq_c = try cpu.allocF32(sqM * sqD, &diag);
+    defer sq_c.deinit();
+    const sk_c = try cpu.allocF32(sqM * sqD, &diag);
+    defer sk_c.deinit();
+    const sv_c = try cpu.allocF32(sqM * sqD, &diag);
+    defer sv_c.deinit();
+    const sq_g = try gpu.allocF32(sqM * sqD, &diag);
+    defer sq_g.deinit();
+    const sk_g = try gpu.allocF32(sqM * sqD, &diag);
+    defer sk_g.deinit();
+    const sv_g = try gpu.allocF32(sqM * sqD, &diag);
+    defer sv_g.deinit();
+    for (0..sqM * 3 * sqD) |i| {
+        const v = rand.float(f32) - 0.5;
+        sqkv_c.slice(f32)[i] = v;
+        sqkv_g.slice(f32)[i] = v;
+    }
+    try cpu.splitQkv(sqkv_c, sq_c, sk_c, sv_c, sqM, sqD, &diag);
+    try gpu.splitQkv(sqkv_g, sq_g, sk_g, sv_g, sqM, sqD, &diag);
+    try gpu.sync(&diag);
+    for (0..sqM * sqD) |i| {
+        try std.testing.expectEqual(sq_c.slice(f32)[i], sq_g.slice(f32)[i]);
+        try std.testing.expectEqual(sk_c.slice(f32)[i], sk_g.slice(f32)[i]);
+        try std.testing.expectEqual(sv_c.slice(f32)[i], sv_g.slice(f32)[i]);
+    }
+    const swh_c = try cpu.allocF32(sqM * 2 * sqD, &diag);
+    defer swh_c.deinit();
+    const swh_g = try gpu.allocF32(sqM * 2 * sqD, &diag);
+    defer swh_g.deinit();
+    const swo_c = try cpu.allocF32(sqM * sqD, &diag);
+    defer swo_c.deinit();
+    const swo_g = try gpu.allocF32(sqM * sqD, &diag);
+    defer swo_g.deinit();
+    for (0..sqM * 2 * sqD) |i| {
+        const v = (rand.float(f32) - 0.5) * 2.0;
+        swh_c.slice(f32)[i] = v;
+        swh_g.slice(f32)[i] = v;
+    }
+    try cpu.swigluSplitMulAct(swh_c, swo_c, sqM, sqD, &diag);
+    try gpu.swigluSplitMulAct(swh_g, swo_g, sqM, sqD, &diag);
+    try gpu.sync(&diag);
+    for (0..sqM * sqD) |i| try std.testing.expect(@abs(swo_c.slice(f32)[i] - swo_g.slice(f32)[i]) < 1e-5);
 }

@@ -67,28 +67,24 @@ const BoundedScaling = struct {
 
 const CausiloAttn = struct {
     q_proj: compute.Linear,
-    k_proj: compute.Linear,
-    v_proj: compute.Linear,
+    kv_proj: compute.Linear, // fused [2W, W]
     out_proj: compute.Linear,
     scaling: ?BoundedScaling = null,
 
     fn deinit(self: CausiloAttn, allocator: Allocator) void {
         self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.kv_proj.deinit();
         self.out_proj.deinit();
         if (self.scaling) |sc| sc.deinit(allocator);
     }
 };
 
 const SwiGLU = struct {
-    gate: compute.Linear, // [2W, W]
-    value: compute.Linear, // [2W, W]
-    output: compute.Linear, // [W, 2W]
+    gate_val: compute.Linear, // fused [2*d_ff, W]
+    output: compute.Linear, // [W, d_ff]
 
     fn deinit(self: SwiGLU) void {
-        self.gate.deinit();
-        self.value.deinit();
+        self.gate_val.deinit();
         self.output.deinit();
     }
 };
@@ -500,9 +496,12 @@ pub const Model = struct {
             try eng.linear(enc_buf, self.emb_proj, feat_buf, R * C, false, diag);
             try eng.causiloEmbPost(feat_buf, nan_mask_buf, self.emb_missing_gpu, y_emb_buf, R, C, W, n_train, diag);
 
-            // 3. 8 Paired Column + Row Layers (same command buffer, zero extra sync!)
-            const max_seq_cr = @max(@max(R, M_col), ROW_LATENTS + C);
-            const cr_sc = try CausiloScratch.init(eng, @max(C, R), max_seq_cr, @max(n_train, @max(M_col, ROW_LATENTS + C)), W, @max(COL_HEADS, ROW_HEADS), W * 2, diag);
+            // 3. 8 Paired Column + Row Layers (same command buffer, zero extra sync, tight scratch!)
+            const depth = self.cfg.column_depth;
+            const RC = ROW_LATENTS + C;
+            const max_nq_cr = @max(@max(C * M_col, C * R), R * RC);
+            const max_nkv_cr = @max(@max(C * n_train, C * M_col), R * RC);
+            const cr_sc = try CausiloScratch.init(eng, max_nq_cr, max_nkv_cr, W, @max(COL_HEADS, ROW_HEADS), W * 2, diag);
             defer cr_sc.deinit();
 
             const col_buf = try eng.allocF32Uninit(C * R * W, diag);
@@ -511,9 +510,6 @@ pub const Model = struct {
             defer col_ctx.deinit();
             const col_lat = try eng.allocF32Uninit(C * M_col * W, diag);
             defer col_lat.deinit();
-
-            const depth = self.cfg.column_depth;
-            const RC = ROW_LATENTS + C;
             // Precompute ALL length_gain vectors on CPU upfront -> ZERO GPU syncs inside loop!
             const lg_col_g = try eng.allocF32Uninit(depth * W, diag);
             defer lg_col_g.deinit();
@@ -574,13 +570,13 @@ pub const Model = struct {
                     try eng.rmsNorm(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
                     try eng.rmsNorm(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
                     try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, &cr_sc, diag);
+                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, false, &cr_sc, diag);
                     try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
                     try eng.concat3dTokens(lat_buf, feat_buf, combined, R, ROW_LATENTS, C, W, diag);
 
                     try eng.rmsNorm(combined, rl.broadcast_norm, q_comb_n, R * RC, W, NORM_EPS, diag);
                     try eng.slice3dPrefix(q_comb_n, kv_lat, R, RC, ROW_LATENTS, W, diag);
-                    try runCausiloAttn(eng, rl.broadcast, q_comb_n, kv_lat, row_upd, R, RC, ROW_LATENTS, W, ROW_HEADS, rb_lg, &cr_sc, diag);
+                    try runCausiloAttn(eng, rl.broadcast, q_comb_n, kv_lat, row_upd, R, RC, ROW_LATENTS, W, ROW_HEADS, rb_lg, false, &cr_sc, diag);
                     try eng.addScaled(combined, row_upd, R * RC * W, 1.0, diag);
 
                     try eng.split3dTokens(combined, lat_buf, feat_buf, R, ROW_LATENTS, C, W, diag);
@@ -590,13 +586,13 @@ pub const Model = struct {
                     try eng.rmsNorm(lat_buf, rl.broadcast_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
                     try eng.rmsNorm(feat_buf, rl.broadcast_norm, feat_n, R * C, W, NORM_EPS, diag);
                     try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.broadcast, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rb_lg, &cr_sc, diag);
+                    try runCausiloAttn(eng, rl.broadcast, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rb_lg, false, &cr_sc, diag);
                     try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
 
                     try eng.rmsNorm(lat_buf, rl.gather_norm, q_lat_n, R * ROW_LATENTS, W, NORM_EPS, diag);
                     try eng.rmsNorm(feat_buf, rl.gather_norm, feat_n, R * C, W, NORM_EPS, diag);
                     try eng.concat3dTokens(q_lat_n, feat_n, kv_full, R, ROW_LATENTS, C, W, diag);
-                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, &cr_sc, diag);
+                    try runCausiloAttn(eng, rl.gather, q_lat_n, kv_full, row_upd, R, ROW_LATENTS, RC, W, ROW_HEADS, rg_lg, false, &cr_sc, diag);
                     try eng.addScaled(lat_buf, row_upd, R * ROW_LATENTS * W, 1.0, diag);
 
                     try runSwiGLUResidual(eng, rl.ff_norm, rl.ff, lat_buf, R * ROW_LATENTS, W, &cr_sc, diag);
@@ -621,7 +617,7 @@ pub const Model = struct {
         const result = try self.allocator.alloc(f32, n_test * out_dim);
         errdefer self.allocator.free(result);
         {
-            const p_sc = try CausiloScratch.init(eng, 1, R, n_train, pred_W, PRED_HEADS, pred_W * 2, diag);
+            const p_sc = try CausiloScratch.init(eng, R, n_train, pred_W, PRED_HEADS, pred_W * 2, diag);
             defer p_sc.deinit();
 
             const ctx_view = rows_buf.sub(0, n_train * pred_W * @sizeOf(f32));
@@ -794,34 +790,36 @@ pub fn predictRegression(
 // ============================================================================
 
 const CausiloScratch = struct {
-    q_norm: metal.Buffer,
-    kv_norm: metal.Buffer,
-    q: metal.Buffer,
-    k: metal.Buffer,
-    v: metal.Buffer,
-    attn_out: metal.Buffer,
-    ff_norm: metal.Buffer,
-    ff_gate: metal.Buffer,
-    ff_val: metal.Buffer,
-    ff_prod: metal.Buffer,
-    cnt_hid: metal.Buffer,
-    cnt_out: metal.Buffer,
+    q_norm: metal.Buffer, // Act
+    kv_norm: metal.Buffer, // Act
+    q: metal.Buffer, // FP32
+    k: metal.Buffer, // FP32
+    v: metal.Buffer, // FP32
+    kv_tmp: metal.Buffer, // FP32 [2 * max_nkv * W]
+    attn_out: metal.Buffer, // FP32
+    tmp_upd: metal.Buffer, // FP32 [max_nq * W]
+    ff_norm: metal.Buffer, // Act
+    ff_gv: metal.Buffer, // Act [max_nq * 2 * d_ff]
+    ff_prod: metal.Buffer, // Act [max_nq * d_ff]
+    cnt_hid: metal.Buffer, // FP32
+    cnt_out: metal.Buffer, // FP32
 
-    fn init(eng: *compute.Engine, B: usize, max_lq: usize, max_lk: usize, W: usize, H: usize, d_ff: usize, diag: *metal.Diag) !CausiloScratch {
-        const q_n = B * max_lq * W;
-        const kv_n = B * max_lk * W;
+    fn init(eng: *compute.Engine, max_nq: usize, max_nkv: usize, W: usize, H: usize, d_ff: usize, diag: *metal.Diag) !CausiloScratch {
+        const q_n = max_nq * W;
+        const kv_n = max_nkv * W;
         return .{
-            .q_norm = try eng.allocF32Uninit(q_n, diag),
-            .kv_norm = try eng.allocF32Uninit(kv_n, diag),
+            .q_norm = try eng.allocActUninit(q_n, diag),
+            .kv_norm = try eng.allocActUninit(kv_n, diag),
             .q = try eng.allocF32Uninit(q_n, diag),
             .k = try eng.allocF32Uninit(kv_n, diag),
             .v = try eng.allocF32Uninit(kv_n, diag),
+            .kv_tmp = try eng.allocF32Uninit(2 * kv_n, diag),
             .attn_out = try eng.allocF32Uninit(q_n, diag),
-            .ff_norm = try eng.allocF32Uninit(q_n, diag),
-            .ff_gate = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
-            .ff_val = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
-            .ff_prod = try eng.allocF32Uninit(B * max_lq * d_ff, diag),
-            .cnt_hid = try eng.allocF32Uninit(B * max_lq * H * 64, diag),
+            .tmp_upd = try eng.allocF32Uninit(q_n, diag),
+            .ff_norm = try eng.allocActUninit(q_n, diag),
+            .ff_gv = try eng.allocActUninit(max_nq * 2 * d_ff, diag),
+            .ff_prod = try eng.allocActUninit(max_nq * d_ff, diag),
+            .cnt_hid = try eng.allocF32Uninit(max_nq * H * 64, diag),
             .cnt_out = try eng.allocF32Uninit(q_n, diag),
         };
     }
@@ -832,10 +830,11 @@ const CausiloScratch = struct {
         self.q.deinit();
         self.k.deinit();
         self.v.deinit();
+        self.kv_tmp.deinit();
         self.attn_out.deinit();
+        self.tmp_upd.deinit();
         self.ff_norm.deinit();
-        self.ff_gate.deinit();
-        self.ff_val.deinit();
+        self.ff_gv.deinit();
         self.ff_prod.deinit();
         self.cnt_hid.deinit();
         self.cnt_out.deinit();
@@ -854,6 +853,7 @@ fn runCausiloAttn(
     W: usize,
     H: usize,
     len_gain_opt: ?metal.Buffer,
+    act_in: bool,
     sc: *const CausiloScratch,
     diag: *metal.Diag,
 ) !void {
@@ -861,9 +861,14 @@ fn runCausiloAttn(
     const nq = B * Lq;
     const nkv = B * Lk;
 
-    try eng.linear(q_normed, attn.q_proj, sc.q, nq, false, diag);
-    try eng.linear(kv_normed, attn.k_proj, sc.k, nkv, false, diag);
-    try eng.linear(kv_normed, attn.v_proj, sc.v, nkv, false, diag);
+    if (act_in) {
+        try eng.linearActIn(q_normed, attn.q_proj, sc.q, nq, false, diag);
+        try eng.linearActIn(kv_normed, attn.kv_proj, sc.kv_tmp, nkv, false, diag);
+    } else {
+        try eng.linear(q_normed, attn.q_proj, sc.q, nq, false, diag);
+        try eng.linear(kv_normed, attn.kv_proj, sc.kv_tmp, nkv, false, diag);
+    }
+    try eng.splitKv(sc.kv_tmp, sc.k, sc.v, nkv, W, diag);
 
     // unit_rms on Q and K heads (clamp mean_sq to FLT_EPS!)
     try eng.rmsNormClamp(sc.q, null, sc.q, nq * H, hd, FLT_EPS, true, diag);
@@ -891,12 +896,11 @@ fn runSwiGLUResidual(
     sc: *const CausiloScratch,
     diag: *metal.Diag,
 ) !void {
-    const d_ff = ff.gate.w.rows;
-    try eng.rmsNorm(x, norm_w, sc.ff_norm, rows, W, NORM_EPS, diag);
-    try eng.linear(sc.ff_norm, ff.gate, sc.ff_gate, rows, false, diag);
-    try eng.linear(sc.ff_norm, ff.value, sc.ff_val, rows, false, diag);
-    try eng.swigluMul(sc.ff_gate, sc.ff_val, sc.ff_prod, rows * d_ff, diag);
-    try eng.linear(sc.ff_prod, ff.output, x, rows, true, diag);
+    const d_ff = ff.output.w.cols;
+    try eng.rmsNormAct(x, norm_w, sc.ff_norm, rows, W, NORM_EPS, diag);
+    try eng.linearActInOut(sc.ff_norm, ff.gate_val, sc.ff_gv, rows, diag);
+    try eng.swigluSplitMulAct(sc.ff_gv, sc.ff_prod, rows, d_ff, diag);
+    try eng.linearActIn(sc.ff_prod, ff.output, x, rows, true, diag);
 }
 
 fn runAttnLayer(
@@ -916,39 +920,51 @@ fn runAttnLayer(
 ) !void {
     const nq = B * Lq;
     const nkv = B * Lk;
-    try eng.rmsNorm(q_in, layer.attn_norm, sc.q_norm, nq, W, NORM_EPS, diag);
-    try eng.rmsNorm(kv_in, layer.attn_norm, sc.kv_norm, nkv, W, NORM_EPS, diag);
-    const tmp_upd = sc.ff_gate;
-    try runCausiloAttn(eng, layer.attn, sc.q_norm, sc.kv_norm, tmp_upd, B, Lq, Lk, W, H, len_gain_opt, sc, diag);
+    const d_ff = layer.ff.output.w.cols;
+    try eng.rmsNormAct(q_in, layer.attn_norm, sc.q_norm, nq, W, NORM_EPS, diag);
+    try eng.rmsNormAct(kv_in, layer.attn_norm, sc.kv_norm, nkv, W, NORM_EPS, diag);
+    try runCausiloAttn(eng, layer.attn, sc.q_norm, sc.kv_norm, sc.tmp_upd, B, Lq, Lk, W, H, len_gain_opt, true, sc, diag);
     if (out.ptr != q_in.ptr) try eng.copyF32(q_in, out, nq * W, diag);
-    try eng.addScaled(out, tmp_upd, nq * W, 1.0, diag);
-    try runSwiGLUResidual(eng, layer.ff_norm, layer.ff, out, nq, W, sc, diag);
+    try eng.addRmsNormAct(out, sc.tmp_upd, layer.ff_norm, sc.ff_norm, nq, W, NORM_EPS, diag);
+    try eng.linearActInOut(sc.ff_norm, layer.ff.gate_val, sc.ff_gv, nq, diag);
+    try eng.swigluSplitMulAct(sc.ff_gv, sc.ff_prod, nq, d_ff, diag);
+    try eng.linearActIn(sc.ff_prod, layer.ff.output, out, nq, true, diag);
 }
 
 fn loadSwiGLU(eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !SwiGLU {
     var k1: [224]u8 = undefined;
     var k2: [224]u8 = undefined;
-    const gate = try eng.loadLinear(
-        store,
-        std.fmt.bufPrint(&k1, "{s}.gate.weight", .{prefix}) catch unreachable,
-        std.fmt.bufPrint(&k2, "{s}.gate.bias", .{prefix}) catch unreachable,
-        diag,
-    );
-    errdefer gate.deinit();
-    const value = try eng.loadLinear(
-        store,
-        std.fmt.bufPrint(&k1, "{s}.value.weight", .{prefix}) catch unreachable,
-        std.fmt.bufPrint(&k2, "{s}.value.bias", .{prefix}) catch unreachable,
-        diag,
-    );
-    errdefer value.deinit();
+    const gwk = std.fmt.bufPrint(&k1, "{s}.gate.weight", .{prefix}) catch unreachable;
+    const gbk = std.fmt.bufPrint(&k2, "{s}.gate.bias", .{prefix}) catch unreachable;
+    const ginfo = store.get(gwk) orelse return error.TensorNotFound;
+    const d_ff = ginfo.shape[0];
+    const W = ginfo.shape[1];
+
+    const gv_w = try std.heap.smp_allocator.alloc(f32, 2 * d_ff * W);
+    defer std.heap.smp_allocator.free(gv_w);
+    _ = try store.readF32Into(gwk, gv_w[0 .. d_ff * W]);
+    const vwk = std.fmt.bufPrint(&k1, "{s}.value.weight", .{prefix}) catch unreachable;
+    _ = try store.readF32Into(vwk, gv_w[d_ff * W .. 2 * d_ff * W]);
+    const weight = try eng.makeWeightFromF32(gv_w, 2 * d_ff, W, diag);
+    errdefer weight.deinit();
+
+    var bias_buf: ?metal.Buffer = null;
+    if (store.has(gbk)) {
+        const bbuf = try eng.allocF32Uninit(2 * d_ff, diag);
+        errdefer bbuf.deinit();
+        _ = try store.readF32Into(gbk, bbuf.slice(f32)[0..d_ff]);
+        const vbk = std.fmt.bufPrint(&k2, "{s}.value.bias", .{prefix}) catch unreachable;
+        _ = try store.readF32Into(vbk, bbuf.slice(f32)[d_ff .. 2 * d_ff]);
+        bias_buf = bbuf;
+    }
+
     const output = try eng.loadLinear(
         store,
         std.fmt.bufPrint(&k1, "{s}.output.weight", .{prefix}) catch unreachable,
         std.fmt.bufPrint(&k2, "{s}.output.bias", .{prefix}) catch unreachable,
         diag,
     );
-    return .{ .gate = gate, .value = value, .output = output };
+    return .{ .gate_val = .{ .w = weight, .b = bias_buf }, .output = output };
 }
 
 fn loadCausiloAttn(allocator: Allocator, eng: *compute.Engine, store: *const st.Store, prefix: []const u8, diag: *metal.Diag) !CausiloAttn {
@@ -970,20 +986,24 @@ fn loadCausiloAttn(allocator: Allocator, eng: *compute.Engine, store: *const st.
         _ = try store.readF32Into(bk, full_b.?);
     }
 
-    var qkv: [3]compute.Linear = undefined;
-    var ql: usize = 0;
-    errdefer for (qkv[0..ql]) |l| l.deinit();
-    for (0..3) |s| {
-        const weight = try eng.makeWeightFromF32(full_w[s * W * W .. (s + 1) * W * W], W, W, diag);
-        errdefer weight.deinit();
-        var bb: ?metal.Buffer = null;
-        if (full_b) |fb| {
-            const bbuf = try eng.allocF32Uninit(W, diag);
-            @memcpy(bbuf.slice(f32)[0..W], fb[s * W .. (s + 1) * W]);
-            bb = bbuf;
-        }
-        qkv[s] = .{ .w = weight, .b = bb };
-        ql += 1;
+    const wq = try eng.makeWeightFromF32(full_w[0 .. W * W], W, W, diag);
+    errdefer wq.deinit();
+    var bq: ?metal.Buffer = null;
+    errdefer if (bq) |b| b.deinit();
+    if (full_b) |fb| {
+        const bbuf = try eng.allocF32Uninit(W, diag);
+        @memcpy(bbuf.slice(f32)[0..W], fb[0..W]);
+        bq = bbuf;
+    }
+
+    const wkv = try eng.makeWeightFromF32(full_w[W * W .. 3 * W * W], 2 * W, W, diag);
+    errdefer wkv.deinit();
+    var bkv: ?metal.Buffer = null;
+    errdefer if (bkv) |b| b.deinit();
+    if (full_b) |fb| {
+        const bbuf = try eng.allocF32Uninit(2 * W, diag);
+        @memcpy(bbuf.slice(f32)[0 .. 2 * W], fb[W .. 3 * W]);
+        bkv = bbuf;
     }
 
     const out_proj = try eng.loadLinear(
@@ -1027,9 +1047,8 @@ fn loadCausiloAttn(allocator: Allocator, eng: *compute.Engine, store: *const st.
     }
 
     return .{
-        .q_proj = qkv[0],
-        .k_proj = qkv[1],
-        .v_proj = qkv[2],
+        .q_proj = .{ .w = wq, .b = bq },
+        .kv_proj = .{ .w = wkv, .b = bkv },
         .out_proj = out_proj,
         .scaling = scaling,
     };

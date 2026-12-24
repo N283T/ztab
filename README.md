@@ -29,7 +29,7 @@ Everything compiles into a single **`~1.1 MB`** native binary (`zig-out/bin/ztab
 | **Nums AI Causilo 1.5** | `--model causilo` | **1.0 GB** (clf) / **1.0 GB** (reg) | Direct zero-copy `mmap` native `.safetensors`: ECDF midrank + Fourier embedding, 8 paired Column/Row layers (SwiGLU, unit-RMS Q/K heads, `BoundedQASSMax`, final RowLayer broadcast-before-gather), 24-layer `PredictionBlock` (`W=1024, H=8`); 10 classes & 999 quantiles |
 
 All 6 foundation models support:
-- **FP32 (`default`), native FP16 (`--f16`), BF16 (`--bf16`), and Fused Group-32 INT8 (`--q8`)** on Apple Metal (9 KiB `shared` / 2-pass `Cs` GEMM w/ fast direct global store & fused `linearGelu`, zero-sync GPU layout/embedding pipelines, and generalized FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}`) and CPU (macOS Accelerate AMX `cblas_sgemm` + persistent thread pool)
+- **FP32 (`default`), native FP16 (`--f16`), BF16 (`--bf16`), and Fused Group-32 INT8 (`--q8`)** on Apple Metal (9 KiB `shared` / 2-pass `Cs` GEMM w/ fast direct global store, fused `linearGelu`, mixed-precision FP16 activation GEMMs `gemm_f16_x{16,32}_y{16,32}_nt`, 1-simdgroup warp norms for `dim <= 256`, fused residual `add_{rms,layer}_norm{,_warp}{,_f16}`, fused `qkv_proj`/`kv_proj`/`swiglu_split_mul`, tight `O(R*C)` scratch buffers in Kumo/Causilo, zero-sync GPU layout/embedding pipelines, and FlashAttention-2 `sdpa_flash_{f32,f16}_d{32,64,128}` w/ `Ps`-on-`Ss` aliasing) and CPU (macOS Accelerate AMX `cblas_sgemm` + persistent thread pool)
 - **Feature-permutation ensembling (`--ensemble K --seed S`)** with 1× weight loading
 - **Direct CSV/TSV training & inference** (`--train`, `--test`, `--target`, `--out`) with missing-value NaN handling and canonical label encoding
 
@@ -47,17 +47,17 @@ All verified models match official upstream implementations in FP32 (including i
 | **LightGBM** (Zig train -> `.txt` -> Python `lightgbm`) | CPU | **`7.04e-07`** | — | Bidirectional `.txt` roundtrip |
 | **XGBoost 3.5** (`reg`, `bin`, `multi` JSON -> Zig) | CPU | `5.96e-08`–`4.77e-07` | — | Bidirectional JSON, w/ NaNs |
 | **XGBoost 3.5** (Zig train -> JSON -> Python `xgboost`) | CPU | `4.47e-07`–`9.54e-07` | — | Official `xgb.Booster.load_model` |
-| **TabICL v2** Clf / Reg (`48+16×6`) | Metal / CPU | `2.53e-05` / `1.99e-05` | **`1.24e-06`** / **`7.80e-07`** | Reg `2.01e-06` / `3.66e-06` |
-| **NanoTabICLv2** Clf / Reg | Metal / CPU | `3.65e-07` / `7.58e-07` | **`1.04e-06`** / **`1.65e-06`** | Reg `7.95e-07` / `1.37e-06` |
-| **TabPFN v3.5** Clf (160-cls, w/ NaNs) | Metal / CPU | `1.19e-06` / `3.81e-06` | **`7.98e-09`** / **`2.17e-08`** | Direct `.safetensors` |
-| **TabPFN v3.5** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `2.29e-05` / `5.05e-05` | **`1.28e-06`** / **`2.89e-06`** | Direct `.safetensors` |
-| **TabPFN v2.6** Clf (w/ NaNs) | Metal / CPU | `5.07e-04` / `2.98e-04` | **`8.21e-06`** / **`4.98e-06`** | 64 thinking rows + `sdpa_flash_f32_d64` |
-| **TabPFN v2.6** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `1.62e-05` / `3.00e-05` | **`8.25e-07`** / **`1.56e-06`** | 5000 bar logits |
-| **Kumo-Small** Clf / Reg (w/ NaNs) | Metal / CPU | `4.29e-05` / `6.77e-05` | **`1.95e-06`** / **`4.60e-06`** | Reg `1.09e-06` / `2.34e-06` |
-| **Kumo-Large** Clf / Reg (w/ NaNs) | Metal / CPU | `2.02e-05` / `5.97e-05` | **`7.92e-06`** / **`2.83e-05`** | Reg `2.64e-06` / `4.13e-06` (GQA `kv_heads_q=2`) |
-| **Causilo 1.5** Clf / Reg (w/ NaNs) | Metal / CPU | `1.00e-05` / `1.53e-05` | **`5.56e-07`** / **`7.82e-07`** | Reg `1.21e-06` / `1.92e-06` (native mmap) |
+| **TabICL v2** Clf / Reg (`48+16×6`) | Metal / CPU | `3.05e-05` / `1.99e-05` | **`1.19e-06`** / **`7.80e-07`** | Reg `1.87e-06` / `3.66e-06` |
+| **NanoTabICLv2** Clf / Reg | Metal / CPU | `4.21e-07` / `7.58e-07` | **`1.04e-06`** / **`1.65e-06`** | Reg `8.16e-07` / `1.37e-06` |
+| **TabPFN v3.5** Clf (160-cls, w/ NaNs) | Metal / CPU | `1.31e-06` / `3.46e-06` | **`7.60e-09`** / **`1.82e-08`** | Direct `.safetensors` |
+| **TabPFN v3.5** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `2.10e-05` / `5.05e-05` | **`1.20e-06`** / **`2.91e-06`** | Direct `.safetensors` |
+| **TabPFN v2.6** Clf (w/ NaNs) | Metal / CPU | `3.86e-04` / `2.98e-04` | **`4.40e-06`** / **`4.98e-06`** | 64 thinking rows + `sdpa_flash_f32_d64` |
+| **TabPFN v2.6** Reg (5000-bucket, w/ NaNs) | Metal / CPU | `1.48e-05` / `3.00e-05` | **`8.87e-07`** / **`1.56e-06`** | 5000 bar logits |
+| **Kumo-Small** Clf / Reg (w/ NaNs) | Metal / CPU | `2.58e-05` / `6.77e-05` | **`1.74e-06`** / **`4.60e-06`** | Reg `1.43e-06` / `2.34e-06` |
+| **Kumo-Large** Clf / Reg (w/ NaNs) | Metal / CPU | `2.19e-05` / `5.97e-05` | **`8.86e-06`** / **`2.83e-05`** | Reg `2.25e-06` / `4.13e-06` (GQA `kv_heads_q=2`) |
+| **Causilo 1.5** Clf / Reg (w/ NaNs) | Metal / CPU | `1.05e-05` / `1.53e-05` | **`5.77e-07`** / **`7.82e-07`** | Reg `1.33e-06` / `1.92e-06` (native mmap) |
 
-Native Metal `--f16` vs Metal FP32 (`128+32×16`, zero NaN/Inf across all 6 models): `tabicl` `4.48e-04` / `8.26e-04`, `tabpfn-v2.6` `2.62e-04` / `2.56e-04`, `tabpfn` `1.95e-06` / `1.76e-04`, `kumo-small` `7.07e-04` / `2.24e-04`, `kumo-large` `2.33e-03` / `2.27e-04`, `causilo` `1.54e-04` / `1.62e-04`. TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
+Native Metal `--f16` (end-to-end FP16 activation path) vs Metal FP32 (`128+32×16`, zero NaN/Inf across all 6 models × 2 tasks): `tabicl` `4.62e-04` / `6.61e-04`, `tabpfn-v2.6` `3.39e-04` / `4.39e-04`, `tabpfn` `2.14e-06` / `1.71e-04`, `kumo-small` `9.63e-04` / `2.20e-04`, `kumo-large` `2.42e-03` / `2.68e-04`, `causilo` `2.39e-04` / `1.70e-04`. TabICL Metal output was verified bit-identical across 10 consecutive runs (`layer_norm` WAR race fix).
 
 ### 2. Full Tabular ML & Foundation Model Benchmarks (Apple M5 Ultra)
 
@@ -72,20 +72,33 @@ End-to-end wall time includes process launch, CSV parsing, training (or 1× weig
 | **Synth-NaN10%** (`1000×20`, R²) | `0.6366` (`126ms`) | `0.6010` (`44ms`) | `0.7765` (`34ms`) | `0.5236` (`285ms`) | `0.5226` (`49ms`) | `0.3194` (`5ms`) | `0.6686` (`3358ms`) | `0.8718` (`373ms`) | `0.8693` (`690ms`) | `0.8935` (`654ms`) | `0.8897` (`1003ms`) | **`0.8957`** (`2276ms`) | `0.8913` (`2740ms`) |
 | **NanoTabICL-Prior** (`500×12`, Acc) | `0.9000` (`35ms`) | `0.9100` (`20ms`) | `0.8300` (`14ms`) | `0.6900` (`16ms`) | `0.5700` (`11ms`) | `0.5500` (`7ms`) | `0.4700` (`1663ms`) | `0.8700` (`371ms`) | `0.8500` (`315ms`) | **`0.9200`** (`417ms`) | `0.9100` (`507ms`) | **`0.9200`** (`1078ms`) | **`0.9200`** (`1219ms`) |
 
-### 3. Single-Pass Forward Throughput (`512 train + 128 test × 20 features`, Apple M5 Ultra)
+### 3. Single-Pass, Steady-State & Scaling Throughput (Apple M5 Ultra)
 
-Median of 3 runs (1 warmup; min in parentheses) after Phase 1 (zero-sync GPU ops, FlashAttention-2 `D=32,64,128`, vectorized `bf16`/`q8` GEMM, `--f16` MMA) and Phase 2 (9 KiB shared / 2-pass `Cs` GEMM + direct global store, fused `linearGelu`, GPU-accelerated Kumo/Causilo embeddings, fully batched TabPFN v2.6 column SDPA). Baseline (pre-optimization) Metal FP32 and PyTorch MPS (`warm`, same input) shown for comparison:
+Median of 3 solo runs (min in parentheses) after Phase 3 (end-to-end FP16 activation buffers + mixed-precision GEMMs, 1-simdgroup warp norms for `dim <= 256`, fused `add_{rms,layer}_norm`, fused `qkv_proj`/`kv_proj`/`swiglu_split_mul`, `Ps`-on-`Ss` FlashAttention-2 FP16 aliasing, and fixing the `O(R^2)` scratch over-allocation in `KumoScratch` and `CausiloScratch`).
 
-| Model | Weight Size | Base FP32 | Phase 1 FP32 | Metal FP32 | Metal FP16 | Metal BF16 | Metal Q8 | CPU FP32 (30t AMX) | PyTorch MPS FP32 / AMP |
+#### `512 train + 128 test × 20 features` (Single-Pass Forward)
+
+| Model | Weight Size | Base FP32 | Phase 2 FP16 | Metal FP32 | Metal FP16 | Metal BF16 | Metal Q8 | Steady `ens=4` (`f32`/`f16`/`q8`) | PyTorch MPS FP32 / AMP |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **TabICL v2** | 105 MB | `73.0 ms` | `59.0 ms` | `53.0 ms` (`43`) | **`40.0 ms`** (`37`) | `59.0 ms` (`49`) | `41.0 ms` (`38`) | `250.0 ms` | `112.4` / `71.9 ms` |
-| **TabPFN v2.6** | 41 MB | `143.0 ms` | `109.0 ms` | `37.0 ms` (`36`) | **`34.0 ms`** (`34`) | `35.0 ms` (`34`) | **`34.0 ms`** (`34`) | `640.0 ms` | — |
-| **TabPFN v3.5** | 835 MB | `129.0 ms` | `72.0 ms` | `80.0 ms` (`73`) | **`70.0 ms`** (`70`) | `79.0 ms` (`73`) | `102.0 ms` (`70`) | `661.0 ms` | `28.6` / `31.3 ms` |
-| **Kumo-Small** | 105 MB | `144.0 ms` | `115.0 ms` | `85.0 ms` (`84`) | **`84.0 ms`** (`83`) | `85.0 ms` (`85`) | `87.0 ms` (`87`) | `299.0 ms` | `18.4` / `22.0 ms` |
-| **Kumo-Large** | 815 MB | `324.0 ms` | `243.0 ms` | `163.0 ms` (`160`) | **`158.0 ms`** (`154`) | `191.0 ms` (`175`) | `174.0 ms` (`157`) | `1273.0 ms` | `41.7` / `32.2 ms` |
-| **Causilo 1.5** | 1.0 GB | `376.0 ms` | `268.0 ms` | `233.0 ms` (`218`) | `236.0 ms` (`221`) | `246.0 ms` (`245`) | **`229.0 ms`** (`210`) | `1876.0 ms` | `64.9` / `55.1 ms` |
+| **TabICL v2** | 105 MB | `73 ms` | `40 ms` | `58 ms` (`45`) | **`37 ms`** (`36`) | `49 ms` (`43`) | `48 ms` (`48`) | `21.0` / `30.3` / `32.3 ms` | `112.4` / `71.9 ms` |
+| **TabPFN v2.6** | 41 MB | `143 ms` | `34 ms` | `36 ms` (`36`) | `34 ms` (`33`) | **`33 ms`** (`33`) | `34 ms` (`34`) | `29.3` / `28.0` / `28.7 ms` | — |
+| **TabPFN v3.5** | 835 MB | `129 ms` | `70 ms` | `78 ms` (`69`) | **`75 ms`** (`65`) | `90 ms` (`72`) | `85 ms` (`72`) | `57.0` / `56.7` / `57.3 ms` | `28.6` / `31.3 ms` |
+| **Kumo-Small** | 105 MB | `144 ms` | `84 ms` | **`25 ms`** (`23`) | `36 ms` (`34`) | `37 ms` (`37`) | `37 ms` (`37`) | **`22.7`** / `30.0` / `25.0 ms` | `18.4` / `22.0 ms` |
+| **Kumo-Large** | 815 MB | `324 ms` | `158 ms` | `75 ms` (`74`) | `77 ms` (`70`) | `97 ms` (`80`) | **`71 ms`** (`71`) | `61.3` / `62.0` / `65.0 ms` | `41.7` / `32.2 ms` |
+| **Causilo 1.5** | 1.0 GB | `376 ms` | `236 ms` | `99 ms` (`93`) | `119 ms` (`93`) | `119 ms` (`92`) | **`87 ms`** (`85`) | `75.7` / **`70.3`** / `76.7 ms` | `64.9` / `55.1 ms` |
 
-Cold-start model load in `ztab` is `6–199 ms` (vs several seconds for Python + PyTorch import/init).
+#### `1024 train + 256 test × 20 features` (Scaling vs Phase 2)
+
+| Model | Phase 2 FP32 / FP16 | Phase 3 Metal FP32 | Phase 3 Metal FP16 | Phase 3 Metal Q8 | Speedup vs Phase 2 |
+|---|---:|---:|---:|---:|---:|
+| **TabICL v2** | `66` / `63 ms` | `68 ms` (`67`) | **`63 ms`** (`62`) | `65 ms` (`65`) | `1.0×` |
+| **TabPFN v2.6** | `69` / `65 ms` | `70 ms` (`70`) | **`65 ms`** (`64`) | `66 ms` (`65`) | `1.0×` |
+| **TabPFN v3.5** | `130` / `126 ms` | `125 ms` (`124`) | **`123 ms`** (`123`) | `128 ms` (`128`) | `1.04×` |
+| **Kumo-Small** | `207` / `227 ms` | **`38 ms`** (`37`) | `46 ms` (`40`) | `53 ms` (`48`) | **`5.4×`** (FP32) / **`4.9×`** (FP16) |
+| **Kumo-Large** | `476` / `466 ms` | `129 ms` (`129`) | **`123 ms`** (`122`) | `127 ms` (`127`) | **`3.7×`** (FP32) / **`3.8×`** (FP16) |
+| **Causilo 1.5** | `710` / `712 ms` | `170 ms` (`170`) | **`160 ms`** (`159`) | `167 ms` (`167`) | **`4.2×`** (FP32) / **`4.5×`** (FP16) |
+
+Steady-state per-pass time is `(ens=4 - ens=1) / 3` using end-to-end CSV `infer=XXms`. Note on `tabicl` steady `ens=4`: `f32` `e1` showed cold jitter (`65 ms`, `e4=128 ms` identical to `f16`'s `e4=128 ms`, `e1=37 ms`). Cold-start model load in `ztab` is `6–199 ms` (vs several seconds for Python + PyTorch import/init).
 
 ### 4. Classic ML Speedup vs Baseline & Python (`n_estimators=100`, `n_jobs=1`)
 
@@ -116,7 +129,7 @@ Cold-start model load in `ztab` is `6–199 ms` (vs several seconds for Python +
 
 - **Class count limits**: TabICL v2, TabPFN v2.6, Kumo-Tabular, and Causilo 1.5 use their native `<= 10`-class heads (ECOC / multi-class extension is not yet implemented for those). TabPFN v3.5 supports up to **160 classes** natively via `ManyClassDecoder`.
 - **Preprocessing parity**: Foundation model CSV mode uses train-only standardization (plus `log` sigma-clipping for Kumo) and native missing-value handling, without the full multi-view power/rank-Gaussian preprocessing recipes used by default Python wrappers — accuracy on heavily skewed features may benefit from `--ensemble K` or upstream preprocessing.
-- **Remaining gap vs warm PyTorch MPS**: `ztab` beats warm PyTorch MPS on TabICL v2 (`40–53 ms` vs `71.9–112.4 ms`) and cuts TabPFN v2.6 to `34–37 ms`, while warm PyTorch MPS remains ~2.2–4.5× faster on TabPFN v3.5, Kumo, and Causilo because `ztab` still stores intermediate activations in FP32 and executes unfused norm/attention/projection dispatches per layer.
+- **Remaining gap vs warm PyTorch MPS**: In steady-state `ens=4` (`512+128×20`), `ztab` beats warm PyTorch MPS on **TabICL v2** (`30.3 ms` FP16 / `e4=128 ms` vs `71.9–112.4 ms`), nearly matches **Kumo-Small** (`22.7 ms` FP32 vs `18.4 / 22.0 ms`), and narrows **Causilo 1.5** to `70.3 ms` FP16 vs `55.1 / 64.9 ms` (~1.1–1.3×). Warm PyTorch MPS remains ~1.5–2.0× faster on **TabPFN v3.5** (`56.7 ms` vs `28.6 / 31.3 ms`) and **Kumo-Large** (`61.3–62.0 ms` vs `41.7 / 32.2 ms`), because attention/projection intermediates (`Q`, `K`, `V`, `qkv_tmp`, `attn_out`, `proj_out`) and residual streams are still FP32 and `split_qkv`/`split_kv` remain separate dispatches. On `kumo-small`, FP32 (`22.7 ms` steady-state, `25 ms` single-pass) is currently faster than FP16/BF16/Q8 (`30–37 ms`), consistent with `sdpa_flash_f16_d*` vs `sdpa_flash_f32_d*` dispatch overhead at small batch sizes.
 - **CatBoost JSON**: `src/catboost.zig` uses a CatBoost-style oblivious-tree JSON schema (`oblivious_trees`/`splits`/`leaf_values`) and supports optional `features_info.float_features` border lookup, but has not been oracle-tested against the Python `catboost` package.
 - **Tabular MLP**: `src/mlp.zig` runs parallel `@Vector(8, f32)` SIMD CPU analytical backprop with fixed simple defaults, explaining the uncalibrated logloss on small datasets.
 
