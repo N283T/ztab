@@ -1,5 +1,6 @@
 //! Pure-Zig columnar DataFrame with native CSV, Apache Parquet, Arrow IPC/Feather,
-//! NumPy `.npy`, and `.npz` I/O powered by `zbiokit-commons`.
+//! NumPy `.npy`, and `.npz` I/O (zero external Zig dependencies; self-contained
+//! codecs vendored under `src/io/`).
 //!
 //! Provides core Pandas/Polars operations (`select`, `drop`, `rename`, `slice`,
 //! `head`, `tail`, `filter`, `sortBy`, `groupByAgg`, `join`, `describe`,
@@ -8,12 +9,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const commons = @import("zbiokit_commons");
 const csv = @import("csv.zig");
 
-const parquet = commons.io.parquet;
-const arrow_ipc = commons.io.arrow_ipc;
-const ml = commons.io.ml;
+const parquet = @import("io/parquet.zig");
+const arrow_ipc = @import("io/arrow_ipc.zig");
+const ml = @import("io/ml.zig");
 
 pub const DType = enum(u8) {
     f64 = 0,

@@ -46,4 +46,7 @@ test {
     _ = tabpfn_v26;
     _ = kumo;
     _ = causilo;
+    _ = @import("io/parquet.zig");
+    _ = @import("io/arrow_ipc.zig");
+    _ = @import("io/ml.zig");
 }

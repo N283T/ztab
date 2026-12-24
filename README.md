@@ -2,11 +2,11 @@
 
 Standalone multi-model tabular DataFrame, classic machine learning, and foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`, macOS & Linux `x86_64`/`aarch64`), with a versioned C-ABI shared library (`libztab.{dylib,so}`) and a `scikit-learn`-compatible Python package (`python/ztab/`).
 
-Compiles into a **`2.4 MB`** native CLI binary (`zig-out/bin/ztab`) and **`2.1 MB`** shared library (`zig-out/lib/libztab.{dylib,so}`) with **zero Python, PyTorch, LightGBM, XGBoost, libomp, or Xcode CLI runtime dependencies** (local path dependency: sibling `../zbiokit-commons` for Parquet/Arrow IPC/NPY/NPZ I/O).
+Compiles into a **`2.4 MB`** native CLI binary (`zig-out/bin/ztab`) and **`2.1 MB`** shared library (`zig-out/lib/libztab.{dylib,so}`) with **zero Python, PyTorch, LightGBM, XGBoost, libomp, Xcode CLI runtime dependencies, and zero external Zig dependencies** (`build.zig.zon` has `.dependencies = .{}`).
 
 ## v0.2 Stack Overview
 
-1. **Pure-Zig Columnar DataFrame (`src/df.zig`)** — CSV/TSV, Apache Parquet (Snappy read/write via `zbiokit-commons`), Arrow IPC/Feather v2, `.npy`/`.npz`, plus `select`, `drop`, `rename`, `slice`, `head`, `tail`, `filter`, `sortBy`, `groupByAgg`, `join` (inner/left), `describe`, `formatTable`, and zero-overhead `toTable` conversion for ML/FM training. CLI tools: `--df-info`, `--df-convert`, and automatic format dispatch on `--train`/`--test`.
+1. **Pure-Zig Columnar DataFrame (`src/df.zig` + `src/io/`)** — CSV/TSV, Apache Parquet (Snappy/Gzip/Zstd/LZ4 read, Snappy/Gzip/LZ4/uncompressed write), Arrow IPC/Feather v2, `.npy`/`.npz`, plus `select`, `drop`, `rename`, `slice`, `head`, `tail`, `filter`, `sortBy`, `groupByAgg`, `join` (inner/left), `describe`, `formatTable`, and zero-overhead `toTable` conversion for ML/FM training. CLI tools: `--df-info`, `--df-convert`, and automatic format dispatch on `--train`/`--test`.
 2. **`zlearn` Classic ML, Unsupervised, Preprocessing & Metrics** — Expands the original GBDT/Forest/Linear/MLP suite with Lasso/ElasticNet (`--model lasso|elasticnet`), GaussianNB (`--model nb`), SIMD parallel KNN (`--model knn`), Platt-SMO SVC/SVR (`--model svm`), PCA/TruncatedSVD (`--model pca`), parallel k-means++ (`--model kmeans`), DBSCAN (`--model dbscan`), `StandardScaler`/`MinMaxScaler`/`RobustScaler`/`SimpleImputer`/`QuantileTransformer`/`OneHotEncoder`/`TargetEncoder`/`PolynomialFeatures`, exact `f64` ROC-AUC/PR-AUC/F1/LogLoss/R²/RMSE/MAE, and `--cv <K>` (`StratifiedKFold` for classification, `KFold` for regression).
 3. **Versioned C-ABI Shared Library (`src/c_api.zig`, `ABI_VERSION = 1`)** — Exports persistent warm Metal GPU foundation model handles (`ztab_fm_{load,predict,destroy}`), all 14 classic ML estimators, unsupervised models, scalers, metrics, and DataFrame operations.
 4. **Python Package (`python/ztab/`, `hatchling` + `cffi`)** — `scikit-learn`-compatible estimators (`Pipeline`, `get_params`/`clone`), `ztab.DataFrame`, and `ztab.metrics`, with lazy 1× resident Metal GPU weight caching across calls.
@@ -178,7 +178,6 @@ Verified via `pytest python/tests/test_ztab.py -v -s` (6/6 passed in `1.54 s`, A
 
 ### Caveats & Limitations
 
-- **Local path dependency**: `build.zig.zon` references sibling `../zbiokit-commons` (v0.11.2) for Parquet/Arrow IPC/`.npy`/`.npz` I/O. Standalone builds without that sibling checkout require vendoring or switching to a fetched dependency URL.
 - **Ridge standardization**: `ztab.Ridge` standardizes features internally before applying L2 penalty `alpha`, whereas `sklearn.linear_model.Ridge` does not — compare on standardized features for exact parity.
 
 - **Class count limits**: TabICL v2, TabPFN v2.6, Kumo-Tabular, and Causilo 1.5 use their native `<= 10`-class heads (ECOC / multi-class extension is not yet implemented for those). TabPFN v3.5 supports up to **160 classes** natively via `ManyClassDecoder`.

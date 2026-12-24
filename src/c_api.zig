@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const ztab = @import("ztab");
-const commons = @import("zbiokit_commons");
 
 const allocator = std.heap.c_allocator;
 
@@ -1054,7 +1053,6 @@ export fn ztab_df_format(handle_opt: ?*DfHandle, max_rows: usize, buf: [*]u8, ca
 }
 
 test "c_api abi, metrics, classic_ml, pca, kmeans, dbscan" {
-    _ = commons;
     try std.testing.expectEqual(@as(c_int, 1), ztab_abi_version());
     const yt = [_]f32{ 0, 0, 1, 1 };
     const sc = [_]f32{ 0.1, 0.4, 0.35, 0.8 };

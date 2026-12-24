@@ -7,20 +7,11 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.2.0");
 
-    const commons = b.dependency("zbiokit_commons", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const commons_mod = commons.module("zbiokit_commons");
-
     const lib = b.addModule("ztab", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "zbiokit_commons", .module = commons_mod },
-        },
     });
 
     const exe = b.addExecutable(.{
@@ -32,7 +23,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "ztab", .module = lib },
-                .{ .name = "zbiokit_commons", .module = commons_mod },
                 .{ .name = "build_options", .module = options.createModule() },
             },
         }),
@@ -49,7 +39,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "ztab", .module = lib },
-                .{ .name = "zbiokit_commons", .module = commons_mod },
             },
         }),
     });

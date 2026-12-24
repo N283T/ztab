@@ -3,11 +3,7 @@
     .version = "0.2.0",
     .fingerprint = 0xa96405fa1fe2c47b,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{
-        .zbiokit_commons = .{
-            .path = "../zbiokit-commons",
-        },
-    },
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",

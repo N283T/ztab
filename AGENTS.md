@@ -4,7 +4,7 @@
 
 `ztab` (`v0.2.0`) is a standalone multi-model tabular DataFrame, classic ML, and foundation model engine written in **pure Zig 0.17.1 + native Apple Metal GPU & cross-platform multi-threaded SIMD/AMX CPU** (`--device auto|metal|cpu`), with a versioned C-ABI shared library (`libztab.{dylib,so}`, `ABI_VERSION = 1`) and a `scikit-learn`-compatible Python package (`python/ztab/`):
 
-- **DataFrame (`src/df.zig` + sibling `../zbiokit-commons`)**: Pure-Zig columnar DataFrame with CSV/TSV, Apache Parquet (Snappy), Arrow IPC/Feather v2, `.npy`/`.npz` I/O, `select`/`drop`/`rename`/`slice`/`head`/`tail`/`filter`/`sortBy`/`groupByAgg`/`join`/`describe`/`formatTable`/`toTable`, plus CLI `--df-info`, `--df-convert`, and auto-format `--train`/`--test`.
+- **DataFrame (`src/df.zig` + `src/io/`)**: Pure-Zig columnar DataFrame with CSV/TSV, Apache Parquet (Snappy/Gzip/Zstd/LZ4), Arrow IPC/Feather v2, `.npy`/`.npz` I/O, `select`/`drop`/`rename`/`slice`/`head`/`tail`/`filter`/`sortBy`/`groupByAgg`/`join`/`describe`/`formatTable`/`toTable`, plus CLI `--df-info`, `--df-convert`, and auto-format `--train`/`--test`.
 - **Classic ML, Unsupervised & Preprocessing (pure Zig)**:
   - `lgbm` — Histogram leaf-wise GBDT trainer, multi-threaded inference, bidirectional official LightGBM `.txt` compatibility.
   - `xgb` — Depth-wise histogram GBDT trainer (L1/L2/gamma, `default_left` NaN routing) + bidirectional official XGBoost 3.x JSON compatibility.
@@ -50,7 +50,8 @@ uv run --with torch --with safetensors --with numpy --with scikit-learn --with p
 - `src/compute.zig` — Unified `Engine` (`auto|metal|cpu`, `f32|f16|bf16|q8`, `--profile`, `--bench-kernels`, `--no-mpp`), shape/dtype-aware MPP GEMM & hybrid SDPA dispatch, `sdpaBatchedActOut`, `actElemSize`, mixed-precision FP16 AMP & layout helpers, `splitKvRopeRmsNorm`, `qRopeRmsNormScale`, persistent thread pool, macOS Accelerate AMX `cblas_sgemm`, Metal-vs-CPU parity unit tests.
 - `formal/ZtabFormal.lean` — Zero-dependency Lean 4.36.0 proofs (0 warnings, 0 `sorry`) verifying RMSNorm-weight folding, RoPE norm preservation & scalar commutation, online softmax / Split-K merge, Kumo-Large batch fusion, shared-memory tile aliasing/disjointness, `diag(α)` scaling, MPP register-only rescaling (`mpp_sdpa_register_rescale`), and single-CB composition / `col_to_row_cls` bijection (`pipeline_stage_compose_assoc`, `col_to_row_cls_bounds_and_injective`, `col_to_row_cls_src_disjoint`).
 - `src/safetensors.zig` — Zero-copy `mmap` `.safetensors` loader (single & sharded) with `__metadata__` JSON support and `f16`/`f32` conversion helpers.
-- `src/csv.zig`, `src/df.zig` — Pure-Zig CSV/TSV parser and columnar DataFrame (Parquet/Arrow IPC/Feather/NPY/NPZ via `zbiokit-commons`, Pandas/Polars-style ops, `toTable`).
+- `src/io/` — Self-contained pure-Zig columnar & compression I/O codecs vendored from MIT-licensed `zbiokit-commons` (`parquet.zig`, `parquet/{thrift,metadata,encoding,writer}.zig`, `arrow_ipc.zig`, `ml.zig`, `snappy.zig`, `gzip.zig`, `zstd.zig`, `lz4.zig`).
+- `src/csv.zig`, `src/df.zig` — Pure-Zig CSV/TSV parser and columnar DataFrame (Parquet/Arrow IPC/Feather/NPY/NPZ via `src/io/`, Pandas/Polars-style ops, `toTable`).
 - `src/metrics.zig`, `src/preprocess.zig` — Classification/regression metrics, deterministic KFold/StratifiedKFold, scalers, imputers, encoders, and polynomial features.
 - `src/lgbm.zig`, `src/xgboost.zig`, `src/catboost.zig`, `src/forest.zig`, `src/linear.zig`, `src/mlp.zig`, `src/classic_ml.zig`, `src/unsupervised.zig` — Pure-Zig classic ML & unsupervised suite (`lgbm` auto-1t for `<20k` cells; `xgb`, `catboost`, `rf`, `et`, `mlp`, `knn`, `kmeans` parallelized via `compute.Pool`).
 - `src/c_api.zig` — Versioned C-ABI shared library (`libztab.{dylib,so}`, `ABI_VERSION = 1`, `std.heap.c_allocator`, thread-local `ztab_last_error()`).
@@ -64,7 +65,7 @@ uv run --with torch --with safetensors --with numpy --with scikit-learn --with p
 
 ## Rules & Conventions
 
-- **Local Zig dependency**: `build.zig.zon` currently points to sibling `../zbiokit-commons` (v0.11.2); all other runtime components have zero external dependencies.
+- **Zero external Zig dependencies** (`build.zig.zon` has `.dependencies = .{}`).
 - **Never commit model weights** (`.ckpt`, `.safetensors`, `.pt`) or `__pycache__/`. Weights live under `~/.cache/ztab/`.
 - **Metal memory safety**: Always call `try eng.sync(diag)` inside a lexical block before `defer buf.deinit()` frees Metal scratch buffers (`commandBufferWithUnretainedReferences`).
 - **Correctness first**: Any kernel or architecture change must pass `zig build test` and preserve `< 1e-4` FP32 `rel_L2` parity vs official PyTorch / LightGBM / XGBoost oracles.
