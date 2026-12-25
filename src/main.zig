@@ -114,7 +114,7 @@ fn usage() void {
         \\  --target <col>            Target column name (default: target)
         \\  --out <file>              Output predictions CSV path (or converted table with --df-convert)
         \\  --cv <K>                  Run K-fold CV (StratifiedKFold for clf, KFold for reg) on --train
-        \\  --device <auto|metal|cpu> Compute backend (default: auto)
+        \\  --device <auto|metal|cuda|cpu> Compute backend (default: auto)
         \\  --threads <N>             CPU worker threads (default: auto)
         \\  --f16 / --bf16 / --q8     FP16, BF16, or fused Group-32 INT8 weights (Metal/CPU)
         \\  --weights <path>          Model .safetensors path (auto-detected under ~/.cache/ztab/)
@@ -195,7 +195,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !?CliOpts {
             if (std.mem.eql(u8, v, "classification") or std.mem.eql(u8, v, "clf")) opts.task = .classification else if (std.mem.eql(u8, v, "regression") or std.mem.eql(u8, v, "reg")) opts.task = .regression else return error.InvalidTask;
         } else if (std.mem.eql(u8, arg, "--device")) {
             const v = try nextVal(args, &idx);
-            if (std.mem.eql(u8, v, "auto")) opts.device = .auto else if (std.mem.eql(u8, v, "metal")) opts.device = .metal else if (std.mem.eql(u8, v, "cpu")) opts.device = .cpu else return error.InvalidDevice;
+            if (std.mem.eql(u8, v, "auto")) opts.device = .auto else if (std.mem.eql(u8, v, "metal")) opts.device = .metal else if (std.mem.eql(u8, v, "cuda")) opts.device = .cuda else if (std.mem.eql(u8, v, "cpu")) opts.device = .cpu else return error.InvalidDevice;
         } else if (std.mem.eql(u8, arg, "--f16")) {
             opts.precision = .f16;
         } else if (std.mem.eql(u8, arg, "--bf16")) {

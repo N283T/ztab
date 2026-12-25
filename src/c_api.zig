@@ -52,6 +52,7 @@ export fn ztab_engine_create(device_mode: c_int, threads: usize, precision: c_in
     const dmode: ztab.compute.DeviceMode = switch (device_mode) {
         1 => .metal,
         2 => .cpu,
+        3 => .cuda,
         else => .auto,
     };
     const prec: ztab.compute.WeightDType = switch (precision) {

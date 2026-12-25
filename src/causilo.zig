@@ -918,7 +918,7 @@ fn runAttnLayer(
     try eng.rmsNormAct(q_in, layer.attn_norm, sc.q_norm, nq, W, NORM_EPS, diag);
     try eng.rmsNormAct(kv_in, layer.attn_norm, sc.kv_norm, nkv, W, NORM_EPS, diag);
     try runCausiloAttn(eng, layer.attn, sc.q_norm, sc.kv_norm, sc.tmp_upd, B, Lq, Lk, W, H, len_gain_opt, true, sc, diag);
-    if (out.ptr != q_in.ptr) try eng.copyF32(q_in, out, nq * W, diag);
+    if (!out.same(q_in)) try eng.copyF32(q_in, out, nq * W, diag);
     try eng.addRmsNormAct(out, sc.tmp_upd, layer.ff_norm, sc.ff_norm, nq, W, NORM_EPS, diag);
     try eng.linearActInOut(sc.ff_norm, layer.ff.gate_val, sc.ff_gv, nq, diag);
     try eng.swigluSplitMulAct(sc.ff_gv, sc.ff_prod, nq, d_ff, diag);

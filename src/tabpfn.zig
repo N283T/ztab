@@ -1179,7 +1179,7 @@ fn runCrossAttnBlock(
     try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
     try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
-    if (out.ptr != q_in.ptr) {
+    if (!out.same(q_in)) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addRmsNormAct(out, sc.proj_out, blk.ln2, sc.ff_norm, nq, E, RMS_EPS, diag);
@@ -1228,7 +1228,7 @@ fn runAggBlock(
     try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, nhead, nhead, D, scale, 0, diag);
 
     try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
-    if (out.ptr != q_in.ptr) {
+    if (!out.same(q_in)) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addRmsNormAct(out, sc.proj_out, blk.ln_mlp, sc.ff_norm, nq, E, RMS_EPS, diag);
