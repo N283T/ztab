@@ -847,7 +847,7 @@ fn runKumoBlock(
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     try eng.sdpaBatchedActOut(sc.q, sc.k, sc.v, sc.attn_out, B, Lq, Lk, H, Hkv, hd, scale, 0, diag);
     try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
-    if (out.ptr != q_in.ptr) try eng.copyF32(q_in, out, nq * D, diag);
+    if (!out.same(q_in)) try eng.copyF32(q_in, out, nq * D, diag);
     try eng.addRmsNormAct(out, sc.proj_out, blk.mlp_norm, sc.mlp_norm, nq, D, FLT_EPS, diag);
     try eng.linearActInOutGelu(sc.mlp_norm, blk.mlp_fc1, sc.mlp_hid, nq, diag);
     try eng.linearActIn(sc.mlp_hid, blk.mlp_fc2, out, nq, true, diag);

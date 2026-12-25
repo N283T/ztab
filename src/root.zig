@@ -3,6 +3,7 @@
 //! Foundation Models: TabICL v2, NanoTabICL (+ SCM prior generator), TabPFN v3.5, TabPFN v2.6, Kumo-Tabular, Causilo 1.5.
 
 pub const safetensors = @import("safetensors.zig");
+pub const cuda = @import("cuda.zig");
 pub const metal = @import("metal.zig");
 pub const compute = @import("compute.zig");
 pub const csv = @import("csv.zig");
@@ -26,6 +27,7 @@ pub const causilo = @import("causilo.zig");
 
 test {
     _ = safetensors;
+    _ = cuda;
     _ = metal;
     _ = compute;
     _ = csv;

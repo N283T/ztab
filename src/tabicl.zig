@@ -828,7 +828,7 @@ fn runMhaBlock(
 
     // 6. Output projection + fused residual add + pre-norm2
     try eng.linearActIn(sc.attn_out, blk.out_proj, sc.proj_out, nq, false, diag);
-    if (out.ptr != q_in.ptr) {
+    if (!out.same(q_in)) {
         try eng.copyF32(q_in, out, nq * E, diag);
     }
     try eng.addLayerNormAct(out, sc.proj_out, blk.norm2.w, blk.norm2.b, sc.ff_norm, nq, E, 1e-5, diag);

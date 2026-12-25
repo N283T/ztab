@@ -202,7 +202,7 @@ if _got_abi != ABI_VERSION:
 _ENGINE_CACHE: dict[tuple[int, int, int], object] = {}
 _FM_CACHE: dict[tuple[int, int, int, int, int, str | None], object] = {}
 
-_DEVICE_MAP = {"auto": 0, "metal": 1, "cpu": 2}
+_DEVICE_MAP = {"auto": 0, "metal": 1, "cpu": 2, "cuda": 3}
 _PRECISION_MAP = {"f32": 0, "fp32": 0, "f16": 1, "fp16": 1, "bf16": 2, "q8": 3}
 
 
